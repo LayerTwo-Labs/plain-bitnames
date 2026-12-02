@@ -38,6 +38,7 @@ pub use hashes::{
 pub mod keys;
 pub use keys::PublicKey;
 pub mod net;
+pub use nonempty;
 pub mod schema;
 pub mod state;
 pub mod transaction;

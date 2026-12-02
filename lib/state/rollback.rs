@@ -1,7 +1,6 @@
-use nonempty::NonEmpty;
 use serde::{Deserialize, Serialize};
 
-use crate::types::Txid;
+use crate::types::{Txid, nonempty::NonEmpty};
 
 /// Data of type `T` paired with block height at which it was last updated
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -22,6 +22,7 @@ jsonrpsee = { workspace = true }
 libtest-mimic = { workspace = true }
 plain_bitnames = { path = "../lib", features = ["clap"] }
 plain_bitnames_app_rpc_api = { path = "../rpc-api" }
+rand = { workspace = true, features = ["thread_rng"] }
 rcgen = { workspace = true }
 reserve-port = { workspace = true }
 thiserror = { workspace = true }

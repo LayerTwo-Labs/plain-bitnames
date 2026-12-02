@@ -110,6 +110,27 @@ pub(crate) mod borsh {
             borsh::BorshSerialize::serialize(compressed.as_bytes(), writer)
         }
 
+        pub fn non_empty<T, W>(
+            non_empty: &nonempty::NonEmpty<T>,
+            writer: &mut W,
+        ) -> borsh::io::Result<()>
+        where
+            T: BorshSerialize,
+            W: borsh::io::Write,
+        {
+            let len = u32::try_from(non_empty.len()).map_err(|_| {
+                borsh::io::Error::new(
+                    borsh::io::ErrorKind::InvalidInput,
+                    "NonEmpty length exceeds u32::MAX",
+                )
+            })?;
+            len.serialize(writer)?;
+            for item in non_empty {
+                item.serialize(writer)?;
+            }
+            Ok(())
+        }
+
         #[inline(always)]
         pub fn ristretto_point<W>(
             point: &curve25519_dalek::RistrettoPoint,

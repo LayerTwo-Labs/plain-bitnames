@@ -12,12 +12,13 @@ use sneed::{
 use crate::{
     types::{
         Address, AmountOverflowError, Authorized, AuthorizedTransaction,
-        BlockHash, Body, CoinbaseTxid, FilledOutput, FilledTransaction,
-        GetAddress as _, GetValue as _, Header, InPoint, M6id, MerkleRoot,
-        OutPoint, OutPointKey, SpentOutput, Transaction, VERSION, Version,
-        WithdrawalBundle, WithdrawalBundleStatus,
+        BatchIcannRegistrationData, BlockHash, Body, CoinbaseTxid,
+        FilledOutput, FilledTransaction, GetAddress as _, GetValue as _,
+        Header, InPoint, M6id, MerkleRoot, Network, OutPoint, OutPointKey,
+        SpentOutput, Transaction, VERSION, Version, WithdrawalBundle,
+        WithdrawalBundleStatus,
         authorization::{self, BatchVerificationContext},
-        constants, hashes,
+        constants,
         proto::mainchain::TwoWayPegData,
         state::WithdrawalBundleInfo,
         transaction::outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
@@ -76,11 +77,16 @@ pub struct State {
     /// Dropped pending withdrawal bundles (most recent last)
     dropped_withdrawal_bundles:
         DatabaseUnique<UnitKey, SerdeBincode<RollBack<HeightStamped<M6id>>>>,
+    /// `prev_main_height` of the sidechain genesis block (block 0), used as
+    /// the absolute anchor for the batch ICANN sunset (the mainchain block
+    /// that BMMs genesis is at `genesis_prev_main_height + 1`).
+    genesis_prev_main_height: DatabaseUnique<UnitKey, SerdeBincode<u32>>,
     /// Current height
     height: DatabaseUnique<UnitKey, SerdeBincode<u32>>,
     /// Latest failed (known) withdrawal bundle
     latest_failed_withdrawal_bundle:
         DatabaseUnique<UnitKey, SerdeBincode<RollBack<HeightStamped<M6id>>>>,
+    network: Network,
     /// Pending withdrawal bundle. MUST exist in withdrawal_bundles
     pending_withdrawal_bundle: DatabaseUnique<UnitKey, SerdeBincode<M6id>>,
     pub stxos: DatabaseUnique<OutPointKey, SerdeBincode<SpentOutput>>,
@@ -100,9 +106,12 @@ pub struct State {
 }
 
 impl State {
-    pub const NUM_DBS: u32 = bitnames::Dbs::NUM_DBS + 13;
+    pub const NUM_DBS: u32 = bitnames::Dbs::NUM_DBS + 14;
 
-    pub fn new<Tls>(env: &sneed::Env<Tls>) -> Result<Self, Error> {
+    pub fn new<Tls>(
+        env: &sneed::Env<Tls>,
+        network: Network,
+    ) -> Result<Self, Error> {
         let mut rwtxn = env.write_txn()?;
         let bitnames = bitnames::Dbs::new(env, &mut rwtxn)?;
         let coinbase_height =
@@ -118,6 +127,11 @@ impl State {
             env,
             &mut rwtxn,
             "dropped_withdrawal_bundles",
+        )?;
+        let genesis_prev_main_height = DatabaseUnique::create(
+            env,
+            &mut rwtxn,
+            "genesis_prev_main_height",
         )?;
         let height = DatabaseUnique::create(env, &mut rwtxn, "height")?;
         let latest_failed_withdrawal_bundle = DatabaseUnique::create(
@@ -139,7 +153,7 @@ impl State {
                 if db_version
                     < Version {
                         major: 0,
-                        minor: 20,
+                        minor: 21,
                         patch: 0,
                     } =>
             {
@@ -165,8 +179,10 @@ impl State {
             deposit_blocks,
             deposit_mainchain_height,
             dropped_withdrawal_bundles,
+            genesis_prev_main_height,
             height,
             latest_failed_withdrawal_bundle,
+            network,
             pending_withdrawal_bundle,
             stxos,
             tip,
@@ -450,6 +466,10 @@ impl State {
     /// * If the tx is a BitName registration, then the number of bitnames
     ///   in the outputs is exactly one more than the number of bitnames in the
     ///   inputs.
+    /// * If the tx is a Batch ICANN registration, then none of its claimed
+    ///   names are also explicitly spent in the inputs, and the number of
+    ///   bitnames in the outputs equals the number of bitnames in the inputs
+    ///   plus the number of claimed names.
     /// * Otherwise, the number of bitnames in the outputs is equal to
     ///   the number of bitnames in the inputs.
     /// * If the tx is a BitName registration of an existing BitName, then the
@@ -457,12 +477,10 @@ impl State {
     ///   be strictly older than the incumbent's reservation.
     /// * If the tx is a BitName update, then there must be at least one
     ///   BitName input and output
-    /// * If the tx is a Batch Icann registration, then there must be at least
-    ///   as many bitname outputs as there are registered names.
     pub fn validate_bitnames(
         &self,
         rotxn: &RoTxn,
-        main_height: u32,
+        prev_main_height: u32,
         tx: &FilledTransaction,
     ) -> Result<(), Error> {
         let n_bitname_inputs: usize = tx.spent_bitnames().count();
@@ -470,11 +488,6 @@ impl State {
         if tx.is_update() && (n_bitname_inputs < 1 || n_bitname_outputs < 1) {
             return Err(error::BitName::NoBitNamesToUpdate.into());
         };
-        if let Some(batch_icann_data) = tx.batch_icann_data()
-            && n_bitname_outputs < batch_icann_data.plain_names.len()
-        {
-            return Err(Error::TooFewBitNameOutputs);
-        }
         if let Some(name_hash) = tx.registration_name_hash() {
             // A registration must burn the reservation that commits to it,
             // i.e. a spent reservation whose commitment equals
@@ -497,10 +510,13 @@ impl State {
             if let Some(incumbent) =
                 self.bitnames.try_get_bitname(rotxn, &name_hash)?
             {
-                let incumbent_reservation_heights =
-                    incumbent.reservation_heights.latest().data;
-                if main_height
-                    .checked_sub(incumbent_reservation_heights.mainchain)
+                let Some(incumbent_reservation_position) =
+                    incumbent.reservation_positions.latest().data
+                else {
+                    return Err(Error::BitNameAlreadyRegistered { name_hash });
+                };
+                if prev_main_height
+                    .checked_sub(incumbent_reservation_position.mainchain)
                     .is_none_or(|age| age > constants::MAX_RESERVATION_AGE)
                 {
                     return Err(Error::BitNameAlreadyRegistered { name_hash });
@@ -511,8 +527,8 @@ impl State {
                 let challenger_order =
                     (challenger.heights.sidechain, challenger.heights.tx_index);
                 let incumbent_order = (
-                    incumbent_reservation_heights.sidechain,
-                    incumbent_reservation_heights.tx_index,
+                    incumbent_reservation_position.sidechain,
+                    incumbent_reservation_position.tx_index,
                 );
                 if challenger_order >= incumbent_order {
                     return Err(Error::BitNameReservationNotOlder {
@@ -523,6 +539,22 @@ impl State {
             if n_bitname_outputs == n_bitname_inputs + 1 {
                 return Ok(());
             };
+        } else if let Some(batch_icann_data) = tx.batch_icann_data() {
+            // Incumbent UTXOs for claimed names are spent implicitly, so they
+            // must not also be explicitly spent in `inputs`.
+            let claimed: HashSet<_> = batch_icann_data.name_hashes().collect();
+            for (_, spent_output) in tx.spent_bitnames() {
+                if let Some(spent_bitname) = spent_output.bitname()
+                    && claimed.contains(spent_bitname)
+                {
+                    return Err(Error::UtxoDoubleSpent);
+                }
+            }
+            if n_bitname_outputs
+                == n_bitname_inputs + batch_icann_data.plain_names.len()
+            {
+                return Ok(());
+            }
         } else if n_bitname_outputs == n_bitname_inputs {
             return Ok(());
         };
@@ -533,15 +565,44 @@ impl State {
     }
 
     /// If the tx is a batch icann registration, check that
+    /// * Batch ICANN registrations have not sunset (52,560 mainchain blocks
+    ///   after the mainchain block that BMMs the sidechain genesis block)
+    /// * The tx spends at least one input (for signature replay protection)
+    /// * `plain_names` contains no duplicate names
     /// * The signature is valid over the tx
     /// * Each of the declared plain names is a valid ICANN domain name
     pub fn validate_batch_icann(
         &self,
+        rotxn: &RoTxn,
+        prev_main_height: u32,
         tx: &FilledTransaction,
     ) -> Result<(), Error> {
         if let Some(batch_icann_data) = tx.batch_icann_data() {
+            if let Some(genesis_prev_main_height) =
+                self.genesis_prev_main_height.try_get(rotxn, &())?
+                && prev_main_height
+                    .checked_sub(genesis_prev_main_height)
+                    .is_none_or(|age| {
+                        age > constants::BATCH_ICANN_SUNSET_BLOCKS
+                    })
+            {
+                return Err(Error::BatchIcannSunset);
+            }
+            if tx.inputs().is_empty() {
+                return Err(Error::BatchIcannMissingInput);
+            }
             // validate plain names
-            for plain_name in batch_icann_data.plain_names.iter() {
+            let mut seen_names = HashSet::new();
+            for (plain_name, name_hash) in batch_icann_data
+                .plain_names
+                .iter()
+                .zip(batch_icann_data.name_hashes())
+            {
+                if !seen_names.insert(name_hash) {
+                    return Err(Error::AmbiguousBitNameRegistration {
+                        name_hash,
+                    });
+                }
                 // check ascii
                 if !plain_name.is_ascii() {
                     return Err(Error::IcannNameInvalid {
@@ -561,14 +622,14 @@ impl State {
                 }
             }
             // validate signature
-            let msg_hash = hashes::hash(&(
+            let msg_hash = BatchIcannRegistrationData::msg_hash(
                 &tx.transaction.inputs,
                 &tx.transaction.outputs,
                 &batch_icann_data.plain_names,
-            ));
+            );
             if !authorization::verify(
                 &batch_icann_data.signature,
-                &constants::BATCH_ICANN_VERIFYING_KEY,
+                constants::batch_icann_verifying_key(self.network),
                 authorization::Dst::Arbitrary,
                 &msg_hash,
             ) {
@@ -581,7 +642,7 @@ impl State {
     fn validate_tx_input_maturity(
         &self,
         rotxn: &RoTxn,
-        main_height: u32,
+        prev_main_height: u32,
         tx: &FilledTransaction,
         outpoint: &OutPoint,
         filled_output: &FilledOutput,
@@ -601,7 +662,7 @@ impl State {
             OutPoint::Deposit(bitcoin::OutPoint { txid, vout: _ }) => {
                 let deposit_height =
                     self.deposit_mainchain_height.get(rotxn, txid)?;
-                if main_height
+                if prev_main_height
                     .checked_sub(deposit_height)
                     .is_none_or(|height_diff| height_diff < DEPOSIT_MATURITY)
                 {
@@ -634,7 +695,7 @@ impl State {
                 }
             }
             let Some(mainchain_age) =
-                main_height.checked_sub(reservation_heights.mainchain)
+                prev_main_height.checked_sub(reservation_heights.mainchain)
             else {
                 return Err(error::ImmatureOutPoint::BitNameReservation.into());
             };
@@ -644,19 +705,18 @@ impl State {
                 });
             }
         }
-        if let Some(bitname) = filled_output.bitname() {
-            let reservation_heights = self
+        if let Some(bitname) = filled_output.bitname()
+            && let Some(reservation_position) = self
                 .bitnames
                 .get_bitname(rotxn, bitname)?
-                .reservation_heights
+                .reservation_positions
                 .latest()
-                .data;
-            if main_height
-                .checked_sub(reservation_heights.mainchain)
+                .data
+            && prev_main_height
+                .checked_sub(reservation_position.mainchain)
                 .is_none_or(|age| age <= constants::MAX_RESERVATION_AGE)
-            {
-                return Err(error::ImmatureOutPoint::BitNameRegistration.into());
-            }
+        {
+            return Err(error::ImmatureOutPoint::BitNameRegistration.into());
         }
         Ok(())
     }
@@ -665,16 +725,16 @@ impl State {
     pub fn validate_filled_transaction(
         &self,
         rotxn: &RoTxn,
-        main_height: u32,
+        prev_main_height: u32,
         tx: &FilledTransaction,
     ) -> Result<bitcoin::Amount, Error> {
         let () = self.validate_reservations(tx)?;
-        let () = self.validate_bitnames(rotxn, main_height, tx)?;
-        let () = self.validate_batch_icann(tx)?;
+        let () = self.validate_bitnames(rotxn, prev_main_height, tx)?;
+        let () = self.validate_batch_icann(rotxn, prev_main_height, tx)?;
         for (outpoint, filled_output) in tx.spent_inputs() {
             let () = self.validate_tx_input_maturity(
                 rotxn,
-                main_height,
+                prev_main_height,
                 tx,
                 outpoint,
                 filled_output,
@@ -688,7 +748,7 @@ impl State {
         &self,
         rotxn: &RoTxn,
         batch_verification_ctxt: &BatchVerificationContext,
-        main_height: u32,
+        prev_main_height: u32,
         transaction: &AuthorizedTransaction,
     ) -> Result<bitcoin::Amount, Error> {
         let filled_transaction =
@@ -696,8 +756,7 @@ impl State {
         // Pairing authorizations with spent UTXOs via `zip` silently ignores
         // trailing inputs when there are too few authorizations. Require an
         // exact count so that every input requiring authorization is covered.
-        let n_authorizations_required =
-            filled_transaction.spent_utxos_requiring_auth().len();
+        let n_authorizations_required = filled_transaction.spent_utxos.len();
         if transaction.authorizations.len() != n_authorizations_required {
             return Err(Error::WrongNumberOfAuthorizations {
                 expected: n_authorizations_required,
@@ -719,7 +778,7 @@ impl State {
         )?;
         let fee = self.validate_filled_transaction(
             rotxn,
-            main_height,
+            prev_main_height,
             &filled_transaction,
         )?;
         Ok(fee)
@@ -1031,7 +1090,7 @@ mod test {
         test_name: &str,
     ) -> anyhow::Result<(temp_dir::TempDir, sneed::Env, State)> {
         let (temp_dir, env) = temp_env(test_name)?;
-        let state = State::new(&env)?;
+        let state = State::new(&env, crate::types::Network::Regtest)?;
         Ok((temp_dir, env, state))
     }
 

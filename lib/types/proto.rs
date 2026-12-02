@@ -287,14 +287,13 @@ pub mod mainchain {
         hashes::Hash as _,
     };
     use futures::{StreamExt as _, stream::BoxStream};
-    use nonempty::NonEmpty;
     use serde::{Deserialize, Serialize};
     use thiserror::Error;
 
     use super::common::{ConsensusHex, ReverseHex};
     use crate::types::{
         BitcoinOutputContent, FilledOutput, FilledOutputContent, M6id,
-        THIS_SIDECHAIN,
+        THIS_SIDECHAIN, nonempty::NonEmpty,
     };
 
     pub mod generated {
@@ -377,7 +376,7 @@ pub mod mainchain {
     }
 
     impl TryFrom<generated::get_bmm_h_star_commitment_response::Commitment>
-        for nonempty::NonEmpty<Option<crate::types::BlockHash>>
+        for NonEmpty<Option<crate::types::BlockHash>>
     {
         type Error = super::Error;
 
@@ -396,7 +395,7 @@ pub mod mainchain {
                 .into_iter()
                 .map(|ancestor_commitment| ancestor_commitment.try_into())
                 .collect::<Result<_, _>>()?;
-            Ok(nonempty::NonEmpty {
+            Ok(NonEmpty {
                 head: commitment,
                 tail: ancestor_commitments,
             })
@@ -405,7 +404,7 @@ pub mod mainchain {
 
     impl TryFrom<generated::get_bmm_h_star_commitment_response::Result>
         for Result<
-            nonempty::NonEmpty<Option<crate::types::BlockHash>>,
+            NonEmpty<Option<crate::types::BlockHash>>,
             BlockNotFoundError,
         >
     {
@@ -1209,7 +1208,7 @@ pub mod mainchain {
             max_ancestors: u32,
         ) -> Result<
             Result<
-                nonempty::NonEmpty<Option<crate::types::BlockHash>>,
+                NonEmpty<Option<crate::types::BlockHash>>,
                 BlockNotFoundError,
             >,
             super::Error,

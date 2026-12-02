@@ -1,10 +1,11 @@
 //! Connect and disconnect blocks
 
+use std::collections::{BTreeMap, HashSet};
+
 use fallible_iterator::FallibleIterator as _;
-use nonempty::NonEmpty;
+use hashlink::LinkedHashMap;
 use rayon::prelude::ParallelSliceMut as _;
 use sneed::{RoTxn, RwTxn};
-use std::collections::{BTreeMap, HashSet};
 
 use crate::{
     state::{
@@ -12,12 +13,13 @@ use crate::{
         error,
     },
     types::{
-        AmountOverflowError, BitName, BlockHash, Body, FilledOutput,
-        FilledOutputContent, FilledTransaction, GetAddress as _, GetValue as _,
-        Header, InPoint, MerkleRoot, OutPoint, OutPointKey, OutputContent,
-        SpentOutput, TxData,
+        AmountOverflowError, BatchIcannRegistrationData, BitName, BlockHash,
+        Body, FilledOutput, FilledOutputContent, FilledTransaction,
+        GetAddress as _, GetValue as _, Header, InPoint, MerkleRoot, OutPoint,
+        OutPointKey, OutputContent, SpentOutput, TxData,
         authorization::{self, BatchVerificationContext},
         constants,
+        nonempty::NonEmpty,
         state::BitNameReservationPosition,
     },
 };
@@ -29,26 +31,125 @@ fn calculate_total_inputs(body: &Body) -> usize {
 
 fn validate_unique_bitname_registrations(body: &Body) -> Result<(), Error> {
     let mut names = HashSet::new();
-    for name_hash in body
-        .transactions
-        .iter()
-        .filter_map(|tx| tx.registration_name_hash())
-    {
-        if !names.insert(name_hash) {
-            return Err(Error::AmbiguousBitNameRegistration { name_hash });
+    for tx in &body.transactions {
+        match &tx.data {
+            Some(TxData::BitNameRegistration { name_hash, .. }) => {
+                if !names.insert(*name_hash) {
+                    return Err(Error::AmbiguousBitNameRegistration {
+                        name_hash: *name_hash,
+                    });
+                }
+            }
+            Some(TxData::BatchIcann(batch_icann_data)) => {
+                for name_hash in batch_icann_data.name_hashes() {
+                    if !names.insert(name_hash) {
+                        return Err(Error::AmbiguousBitNameRegistration {
+                            name_hash,
+                        });
+                    }
+                }
+            }
+            Some(
+                TxData::BitNameReservation { .. } | TxData::BitNameUpdate(_),
+            )
+            | None => (),
         }
     }
     Ok(())
 }
 
-/// Find the incumbent UTXO replaced by a registration challenge, and the
-/// inpoint of the reservation that authorizes the challenge.
-fn replaced_bitname_registration(
+/// An incumbent BitName UTXO implicitly spent by a registration challenge or a
+/// batch ICANN seizure.
+struct ImplicitlySpentBitNameUtxo {
+    bitname: BitName,
+    outpoint: OutPoint,
+    output: FilledOutput,
+    inpoint: InPoint,
+}
+
+/// Find incumbent UTXOs implicitly spent by a transaction (via a registration
+/// challenge or a batch ICANN seizure).
+fn find_outpoints_implicitly_spent_by_tx(
+    state: &State,
+    rotxn: &RoTxn,
+    tx: &FilledTransaction,
+) -> Result<Vec<OutPoint>, Error> {
+    let mut outpoints = Vec::new();
+    match &tx.transaction.data {
+        Some(TxData::BitNameRegistration { name_hash, .. }) => {
+            if state.bitnames.try_get_bitname(rotxn, name_hash)?.is_some() {
+                let outpoint = state
+                    .bitnames
+                    .try_get_bitname_outpoint(rotxn, name_hash)?
+                    .ok_or(error::BitName::MissingRegistrationUtxo {
+                        bitname: *name_hash,
+                    })?;
+                outpoints.push(outpoint);
+            }
+        }
+        Some(TxData::BatchIcann(batch_icann_data)) => {
+            for name_hash in batch_icann_data.name_hashes() {
+                if state.bitnames.try_get_bitname(rotxn, &name_hash)?.is_some()
+                {
+                    let outpoint = state
+                        .bitnames
+                        .try_get_bitname_outpoint(rotxn, &name_hash)?
+                        .ok_or(error::BitName::MissingRegistrationUtxo {
+                            bitname: name_hash,
+                        })?;
+                    outpoints.push(outpoint);
+                }
+            }
+        }
+        Some(TxData::BitNameReservation { .. } | TxData::BitNameUpdate(_))
+        | None => (),
+    }
+    Ok(outpoints)
+}
+
+/// Find the incumbent UTXOs implicitly spent by a batch ICANN registration.
+fn find_utxos_implicitly_spent_by_batch_icann_registration(
+    state: &State,
+    rotxn: &RoTxn,
+    filled_tx: &FilledTransaction,
+    batch_icann_data: &BatchIcannRegistrationData,
+) -> Result<Vec<ImplicitlySpentBitNameUtxo>, Error> {
+    let mut replaced = Vec::new();
+    let inpoint = InPoint::BatchIcann {
+        txid: filled_tx.txid(),
+    };
+    for name_hash in batch_icann_data.name_hashes() {
+        if state.bitnames.try_get_bitname(rotxn, &name_hash)?.is_none() {
+            continue;
+        }
+        let outpoint = state
+            .bitnames
+            .try_get_bitname_outpoint(rotxn, &name_hash)?
+            .ok_or(error::BitName::MissingRegistrationUtxo {
+                bitname: name_hash,
+            })?;
+        let output = state
+            .utxos
+            .try_get(rotxn, &OutPointKey::from(&outpoint))?
+            .ok_or(error::NoUtxo { outpoint })?;
+        replaced.push(ImplicitlySpentBitNameUtxo {
+            bitname: name_hash,
+            outpoint,
+            output,
+            inpoint,
+        });
+    }
+    Ok(replaced)
+}
+
+/// Find the incumbent UTXO implicitly spent by a registration challenge, and
+/// the inpoint of the reservation that authorizes the challenge.
+fn find_utxo_implicitly_spent_by_bitname_registration(
     state: &State,
     rotxn: &RoTxn,
     filled_tx: &FilledTransaction,
     bitname: &BitName,
-) -> Result<Option<(OutPoint, FilledOutput, InPoint)>, Error> {
+) -> Result<Option<ImplicitlySpentBitNameUtxo>, Error> {
     if state.bitnames.try_get_bitname(rotxn, bitname)?.is_none() {
         return Ok(None);
     }
@@ -77,7 +178,12 @@ fn replaced_bitname_registration(
         txid: filled_tx.txid(),
         vin,
     };
-    Ok(Some((outpoint, output, inpoint)))
+    Ok(Some(ImplicitlySpentBitNameUtxo {
+        bitname: *bitname,
+        outpoint,
+        output,
+        inpoint,
+    }))
 }
 
 fn prune_expired_bitname_reservations(
@@ -205,11 +311,19 @@ pub fn validate(
         .map(|t| state.fill_transaction(rotxn, t))
         .collect::<Result<_, _>>()?;
 
-    // Collect all inputs as fixed-width keys for efficient double-spend detection via sort-and-scan
+    // Collect all inputs (explicit and implicitly replaced BitNames) as
+    // fixed-width keys for efficient double-spend detection via sort-and-scan
     let mut all_input_keys = Vec::with_capacity(total_inputs);
     for filled_transaction in &filled_txs {
         for outpoint in &filled_transaction.transaction.inputs {
             all_input_keys.push(OutPointKey::from_outpoint(outpoint));
+        }
+        for outpoint in find_outpoints_implicitly_spent_by_tx(
+            state,
+            rotxn,
+            filled_transaction,
+        )? {
+            all_input_keys.push(OutPointKey::from_outpoint(&outpoint));
         }
     }
 
@@ -249,19 +363,15 @@ pub fn validate(
     // inputs when there are fewer authorizations than inputs requiring one.
     // Require an exact count so that every input requiring authorization is
     // covered by a provided authorization.
-    let n_authorizations_required: usize = filled_txs
-        .iter()
-        .map(|t| t.spent_utxos_requiring_auth().len())
-        .sum();
+    let n_authorizations_required: usize =
+        filled_txs.iter().map(|t| t.spent_utxos.len()).sum();
     if body.authorizations.len() != n_authorizations_required {
         return Err(Error::WrongNumberOfAuthorizations {
             expected: n_authorizations_required,
             received: body.authorizations.len(),
         });
     }
-    let spent_utxos = filled_txs
-        .iter()
-        .flat_map(|t| t.spent_utxos_requiring_auth().into_iter());
+    let spent_utxos = filled_txs.iter().flat_map(|t| t.spent_utxos.iter());
     for (authorization, spent_utxo) in
         body.authorizations.iter().zip(spent_utxos)
     {
@@ -317,11 +427,19 @@ pub fn prevalidate(
         .map(|t| state.fill_transaction(rotxn, t))
         .collect::<Result<_, _>>()?;
 
-    // Collect all inputs as fixed-width keys for efficient double-spend detection via sort-and-scan
+    // Collect all inputs (explicit and implicitly replaced BitNames) as
+    // fixed-width keys for efficient double-spend detection via sort-and-scan
     let mut all_input_keys = Vec::with_capacity(total_inputs);
     for filled_transaction in &filled_transactions {
         for outpoint in &filled_transaction.transaction.inputs {
             all_input_keys.push(OutPointKey::from_outpoint(outpoint));
+        }
+        for outpoint in find_outpoints_implicitly_spent_by_tx(
+            state,
+            rotxn,
+            filled_transaction,
+        )? {
+            all_input_keys.push(OutPointKey::from_outpoint(&outpoint));
         }
     }
 
@@ -363,7 +481,7 @@ pub fn prevalidate(
     // covered by a provided authorization.
     let n_authorizations_required: usize = filled_transactions
         .iter()
-        .map(|t| t.spent_utxos_requiring_auth().len())
+        .map(|t| t.spent_utxos.len())
         .sum();
     if body.authorizations.len() != n_authorizations_required {
         return Err(Error::WrongNumberOfAuthorizations {
@@ -373,7 +491,7 @@ pub fn prevalidate(
     }
     let spent_utxos = filled_transactions
         .iter()
-        .flat_map(|t| t.spent_utxos_requiring_auth().into_iter());
+        .flat_map(|t| t.spent_utxos.iter());
     for (authorization, spent_utxo) in
         body.authorizations.iter().zip(spent_utxos)
     {
@@ -438,6 +556,12 @@ pub fn connect_prevalidated(
         utxo_puts.insert(OutPointKey::from(&outpoint), filled_output);
     }
 
+    if height == 0 {
+        state
+            .genesis_prev_main_height
+            .put(rwtxn, &(), &prev_main_height)?;
+    }
+
     // Process transactions using precomputed filled_transactions
     for (tx_index, (transaction, filled_tx)) in body
         .transactions
@@ -478,22 +602,56 @@ pub fn connect_prevalidated(
 
         let replaced_registration = match &transaction.data {
             Some(TxData::BitNameRegistration { name_hash, .. }) => {
-                replaced_bitname_registration(
+                find_utxo_implicitly_spent_by_bitname_registration(
                     state, rwtxn, filled_tx, name_hash,
                 )?
             }
             _ => None,
         };
-        let replaced_outpoint = replaced_registration
-            .as_ref()
-            .map(|(outpoint, _, _)| *outpoint);
-        if let Some((outpoint, output, inpoint)) = replaced_registration {
+        let replaced_outpoint =
+            replaced_registration.as_ref().map(|spent| spent.outpoint);
+        if let Some(ImplicitlySpentBitNameUtxo {
+            bitname: _,
+            outpoint,
+            output,
+            inpoint,
+        }) = replaced_registration
+        {
             let () = state
                 .bitnames
                 .delete_bitname_outpoint(rwtxn, &outpoint, &output)?;
             let key = OutPointKey::from(&outpoint);
             utxo_deletes.insert(key, ());
             stxo_puts.insert(key, SpentOutput { output, inpoint });
+        }
+
+        let replaced_batch_icann = match &transaction.data {
+            Some(TxData::BatchIcann(batch_icann_data)) => {
+                find_utxos_implicitly_spent_by_batch_icann_registration(
+                    state,
+                    rwtxn,
+                    filled_tx,
+                    batch_icann_data,
+                )?
+            }
+            _ => Vec::new(),
+        };
+        let mut replaced_batch_icann_outpoints =
+            LinkedHashMap::with_capacity(replaced_batch_icann.len());
+        for ImplicitlySpentBitNameUtxo {
+            bitname,
+            outpoint,
+            output,
+            inpoint,
+        } in replaced_batch_icann
+        {
+            let () = state
+                .bitnames
+                .delete_bitname_outpoint(rwtxn, &outpoint, &output)?;
+            let key = OutPointKey::from(&outpoint);
+            utxo_deletes.insert(key, ());
+            stxo_puts.insert(key, SpentOutput { output, inpoint });
+            replaced_batch_icann_outpoints.insert(bitname, outpoint);
         }
 
         // Accumulate output UTXO puts
@@ -551,6 +709,8 @@ pub fn connect_prevalidated(
                     rwtxn,
                     filled_tx,
                     batch_icann_data,
+                    height,
+                    replaced_batch_icann_outpoints,
                 )?;
             }
         }
@@ -654,6 +814,11 @@ pub fn connect(
             &filled_output,
         )?;
     }
+    if height == 0 {
+        state
+            .genesis_prev_main_height
+            .put(rwtxn, &(), &prev_main_height)?;
+    }
     let mut filled_txs: Vec<FilledTransaction> = Vec::new();
     for (tx_index, transaction) in body.transactions.iter().enumerate() {
         let filled_tx = state.fill_transaction(rwtxn, transaction)?;
@@ -689,16 +854,21 @@ pub fn connect(
         }
         let replaced_registration = match &transaction.data {
             Some(TxData::BitNameRegistration { name_hash, .. }) => {
-                replaced_bitname_registration(
+                find_utxo_implicitly_spent_by_bitname_registration(
                     state, rwtxn, &filled_tx, name_hash,
                 )?
             }
             _ => None,
         };
-        let replaced_outpoint = replaced_registration
-            .as_ref()
-            .map(|(outpoint, _, _)| *outpoint);
-        if let Some((outpoint, output, inpoint)) = replaced_registration {
+        let replaced_outpoint =
+            replaced_registration.as_ref().map(|spent| spent.outpoint);
+        if let Some(ImplicitlySpentBitNameUtxo {
+            bitname: _,
+            outpoint,
+            output,
+            inpoint,
+        }) = replaced_registration
+        {
             let () = state
                 .bitnames
                 .delete_bitname_outpoint(rwtxn, &outpoint, &output)?;
@@ -707,6 +877,36 @@ pub fn connect(
             state
                 .stxos
                 .put(rwtxn, &key, &SpentOutput { output, inpoint })?;
+        }
+        let replaced_batch_icann = match &transaction.data {
+            Some(TxData::BatchIcann(batch_icann_data)) => {
+                find_utxos_implicitly_spent_by_batch_icann_registration(
+                    state,
+                    rwtxn,
+                    &filled_tx,
+                    batch_icann_data,
+                )?
+            }
+            _ => Vec::new(),
+        };
+        let mut replaced_batch_icann_outpoints =
+            LinkedHashMap::with_capacity(replaced_batch_icann.len());
+        for ImplicitlySpentBitNameUtxo {
+            bitname,
+            outpoint,
+            output,
+            inpoint,
+        } in replaced_batch_icann
+        {
+            let () = state
+                .bitnames
+                .delete_bitname_outpoint(rwtxn, &outpoint, &output)?;
+            let key = OutPointKey::from(&outpoint);
+            state.utxos.delete(rwtxn, &key)?;
+            state
+                .stxos
+                .put(rwtxn, &key, &SpentOutput { output, inpoint })?;
+            replaced_batch_icann_outpoints.insert(bitname, outpoint);
         }
         let filled_outputs = filled_tx
             .filled_outputs()
@@ -763,6 +963,8 @@ pub fn connect(
                     rwtxn,
                     &filled_tx,
                     batch_icann_data,
+                    height,
+                    replaced_batch_icann_outpoints,
                 )?;
             }
         }
@@ -899,11 +1101,30 @@ pub fn disconnect_tip_body(
                 )?;
             }
             Some(TxData::BatchIcann(batch_icann_data)) => {
-                let () = state.bitnames.revert_batch_icann(
+                let replaced_outpoints = state.bitnames.revert_batch_icann(
                     rwtxn,
                     &filled_tx,
                     batch_icann_data,
+                    height,
                 )?;
+                for outpoint in replaced_outpoints.rev() {
+                    let outpoint_key = OutPointKey::from(&outpoint);
+                    let spent_output = state
+                        .stxos
+                        .try_get(rwtxn, &outpoint_key)?
+                        .ok_or(Error::NoStxo { outpoint })?;
+                    state.stxos.delete(rwtxn, &outpoint_key)?;
+                    state.utxos.put(
+                        rwtxn,
+                        &outpoint_key,
+                        &spent_output.output,
+                    )?;
+                    let () = state.bitnames.put_bitname_outpoint(
+                        rwtxn,
+                        &outpoint,
+                        &spent_output.output,
+                    )?;
+                }
             }
         }
         filled_txs.push(filled_tx);
@@ -983,6 +1204,9 @@ pub fn disconnect_tip_body(
             computed: merkle_root,
         };
         return Err(err);
+    }
+    if height == 0 {
+        let _ = state.genesis_prev_main_height.delete(rwtxn, &())?;
     }
     // NOTE: the tip, height, and coinbase height are NOT rolled back
     // here; that happens after 2WPD is disconnected, in

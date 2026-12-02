@@ -21,14 +21,10 @@ use crate::types::{
 #[transitive(from(db::Put, db::Error))]
 #[transitive(from(db::TryGet, db::Error))]
 pub enum BitName {
-    #[error("Bitname {bitname} already registered as an ICANN name")]
-    AlreadyIcann { bitname: BitNameId },
     #[error(transparent)]
     Db(Box<db::Error>),
     #[error("Missing BitName {bitname}")]
     Missing { bitname: BitNameId },
-    #[error("Missing BitName input {bitname}")]
-    MissingBitNameInput { bitname: BitNameId },
     #[error(
         "Missing BitName data for {bitname} at block height {block_height}"
     )]
@@ -196,6 +192,10 @@ pub enum Error {
     Authorization(#[from] authorization::Error),
     #[error("bad coinbase output content")]
     BadCoinbaseOutputContent,
+    #[error("batch ICANN registration must spend at least one input")]
+    BatchIcannMissingInput,
+    #[error("batch ICANN registrations have sunset")]
+    BatchIcannSunset,
     #[error(transparent)]
     BitName(#[from] BitName),
     #[error("bitname {name_hash} already registered")]
@@ -261,8 +261,6 @@ pub enum Error {
     NoWithdrawalBundleEventBlock,
     #[error(transparent)]
     PendingWithdrawalBundleUnknown(#[from] PendingWithdrawalBundleUnknown),
-    #[error("Too few BitName outputs")]
-    TooFewBitNameOutputs,
     #[error(
         "unbalanced BitNames: {n_bitname_inputs} BitName inputs, {n_bitname_outputs} BitName outputs"
     )]

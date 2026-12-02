@@ -3,8 +3,8 @@
 use std::net::{SocketAddrV4, SocketAddrV6};
 
 use fallible_iterator::FallibleIterator;
+use hashlink::LinkedHashMap;
 use heed::{BoxedError, BytesDecode, BytesEncode, types::SerdeBincode};
-use nonempty::NonEmpty;
 use serde::{Deserialize, Serialize};
 use sneed::{DatabaseUnique, RoDatabaseUnique, RoTxn, RwTxn, db, env};
 
@@ -17,7 +17,7 @@ use crate::{
         BatchIcannRegistrationData, BitName, BitNameDataUpdates, BitNameSeqId,
         BlockHash, FilledOutput, FilledTransaction, Hash, MutableBitNameData,
         OutPoint, OutPointKey, Txid, Update, bitname_data::XPublicKey,
-        state::BitNameReservationPosition,
+        nonempty::NonEmpty, state::BitNameReservationPosition,
     },
 };
 
@@ -32,13 +32,13 @@ pub(in crate::state) struct BitNameReservation {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BitNameData {
     pub seq_id: BitNameSeqId,
-    /// Heights of the reservation used by the latest registration.
-    pub(in crate::state) reservation_heights:
-        RollBack<TxidStamped<BitNameReservationPosition>>,
+    /// Positions of the reservation used by the latest registration, or `None`
+    /// if the latest registration/claim was a batch ICANN registration (which
+    /// is immediately mature and cannot be challenged by a reservation).
+    pub(in crate::state) reservation_positions:
+        RollBack<TxidStamped<Option<BitNameReservationPosition>>>,
     /// commitment to arbitrary data
     pub(in crate::state) commitment: RollBack<TxidStamped<Option<Hash>>>,
-    /// set if the plain bitname is known to be an ICANN domain
-    pub(in crate::state) is_icann: bool,
     /// optional ipv4 addr
     pub(in crate::state) socket_addr_v4:
         RollBack<TxidStamped<Option<SocketAddrV4>>>,
@@ -58,12 +58,12 @@ impl BitNameData {
         txid: Txid,
         height: u32,
         seq_id: BitNameSeqId,
-        reservation_heights: BitNameReservationPosition,
+        reservation_position: BitNameReservationPosition,
     ) -> Self {
         Self {
             seq_id,
-            reservation_heights: RollBack::<TxidStamped<_>>::new(
-                reservation_heights,
+            reservation_positions: RollBack::<TxidStamped<_>>::new(
+                Some(reservation_position),
                 txid,
                 height,
             ),
@@ -72,7 +72,6 @@ impl BitNameData {
                 txid,
                 height,
             ),
-            is_icann: false,
             socket_addr_v4: RollBack::<TxidStamped<_>>::new(
                 bitname_data.socket_addr_v4,
                 txid,
@@ -93,6 +92,27 @@ impl BitNameData {
                 txid,
                 height,
             ),
+        }
+    }
+
+    // initialize for a newly claimed ICANN BitName
+    pub(in crate::state) fn init_icann(
+        txid: Txid,
+        height: u32,
+        seq_id: BitNameSeqId,
+    ) -> Self {
+        Self {
+            seq_id,
+            reservation_positions: RollBack::<TxidStamped<_>>::new(
+                None, txid, height,
+            ),
+            commitment: RollBack::<TxidStamped<_>>::new(None, txid, height),
+            socket_addr_v4: RollBack::<TxidStamped<_>>::new(None, txid, height),
+            socket_addr_v6: RollBack::<TxidStamped<_>>::new(None, txid, height),
+            paymail_fee_sats: RollBack::<TxidStamped<_>>::new(
+                None, txid, height,
+            ),
+            xpubkey: RollBack::<TxidStamped<_>>::new(None, txid, height),
         }
     }
 
@@ -121,9 +141,8 @@ impl BitNameData {
     ) {
         let Self {
             seq_id: _,
-            reservation_heights: _,
+            reservation_positions: _,
             commitment,
-            is_icann: _,
             socket_addr_v4,
             socket_addr_v6,
             paymail_fee_sats,
@@ -207,9 +226,8 @@ impl BitNameData {
 
         let Self {
             seq_id: _,
-            reservation_heights: _,
+            reservation_positions: _,
             commitment,
-            is_icann: _,
             socket_addr_v4,
             socket_addr_v6,
             paymail_fee_sats,
@@ -242,10 +260,13 @@ impl BitNameData {
         data: MutableBitNameData,
         txid: Txid,
         height: u32,
-        reservation_heights: BitNameReservationPosition,
+        reservation_position: BitNameReservationPosition,
     ) {
-        self.reservation_heights
-            .push(reservation_heights, txid, height);
+        self.reservation_positions.push(
+            Some(reservation_position),
+            txid,
+            height,
+        );
         let () =
             self.apply_updates(Self::registration_updates(data), txid, height);
     }
@@ -257,13 +278,32 @@ impl BitNameData {
         height: u32,
     ) {
         let popped = self
-            .reservation_heights
+            .reservation_positions
             .pop()
             .expect("a replaced registration should have reservation metadata");
+        assert!(popped.data.is_some());
         assert_eq!(popped.txid, txid);
         assert_eq!(popped.height, height);
         let () =
             self.revert_updates(Self::registration_updates(data), txid, height);
+    }
+
+    fn apply_icann_seizure(&mut self, txid: Txid, height: u32) {
+        self.reservation_positions.push(None, txid, height);
+        let () =
+            self.apply_updates(BitNameDataUpdates::delete_all(), txid, height);
+    }
+
+    fn revert_icann_seizure(&mut self, txid: Txid, height: u32) {
+        let popped = self
+            .reservation_positions
+            .pop()
+            .expect("a seized registration should have reservation metadata");
+        assert!(popped.data.is_none());
+        assert_eq!(popped.txid, txid);
+        assert_eq!(popped.height, height);
+        let () =
+            self.revert_updates(BitNameDataUpdates::delete_all(), txid, height);
     }
 
     /** Returns the Bitname data as it was, at the specified block height.
@@ -363,10 +403,12 @@ pub struct Dbs {
         SerdeBincode<BlockHash>,
         SerdeBincode<NonEmpty<PrunedBitNameReservation>>,
     >,
-    /// Incumbent outpoints replaced by registration challenges, keyed by the
-    /// challenging registration txid.
-    replaced_registrations:
-        DatabaseUnique<SerdeBincode<Txid>, SerdeBincode<OutPoint>>,
+    /// Incumbent outpoints implicitly spent by registration challenges or
+    /// batch ICANN seizures, keyed by the replacing txid.
+    replaced_registrations: DatabaseUnique<
+        SerdeBincode<Txid>,
+        SerdeBincode<LinkedHashMap<BitName, OutPoint>>,
+    >,
     /// Indexes current reservation outpoints by creation mainchain height.
     reservation_outpoints_by_initial_mainchain_height:
         DatabaseUnique<U32OutPointCodec, SerdeBincode<()>>,
@@ -461,7 +503,7 @@ impl Dbs {
         self.bitnames.try_get(rotxn, bitname)
     }
 
-    pub(in crate::state) fn try_get_bitname_outpoint(
+    pub(crate) fn try_get_bitname_outpoint(
         &self,
         rotxn: &RoTxn,
         bitname: &BitName,
@@ -851,10 +893,12 @@ impl Dbs {
         {
             let replaced_outpoint = replaced_outpoint
                 .ok_or(Error::MissingRegistrationUtxo { bitname })?;
+            let mut replaced = LinkedHashMap::with_capacity(1);
+            replaced.insert(bitname, replaced_outpoint);
             self.replaced_registrations.put(
                 rwtxn,
                 &filled_tx.txid(),
-                &replaced_outpoint,
+                &replaced,
             )?;
             let () = current_data.apply_registration(
                 bitname_data.clone(),
@@ -895,11 +939,24 @@ impl Dbs {
         else {
             return Err(Error::Missing { bitname });
         };
-        let reservation_heights =
-            current_data.reservation_heights.latest().data;
-        let replaced_outpoint = self
+        let reservation_position = current_data
+            .reservation_positions
+            .latest()
+            .data
+            .ok_or(Error::NoReservationForRegistration { bitname })?;
+        let replaced_outpoint = match self
             .replaced_registrations
-            .try_get(rwtxn, &filled_tx.txid())?;
+            .try_get(rwtxn, &filled_tx.txid())?
+        {
+            Some(replaced) => {
+                assert_eq!(replaced.len(), 1);
+                let (&replaced_bitname, &outpoint) =
+                    replaced.front().expect("non-empty replaced map");
+                assert_eq!(replaced_bitname, bitname);
+                Some(outpoint)
+            }
+            None => None,
+        };
         if replaced_outpoint.is_some() {
             let () = current_data.revert_registration(
                 registration_data.clone(),
@@ -944,82 +1001,95 @@ impl Dbs {
             }).expect("A BitName registration tx should correspond to a burned reservation");
         let reservation = BitNameReservation {
             commitment: implied_commitment,
-            heights: reservation_heights,
+            heights: reservation_position,
         };
         self.reservations
             .put(rwtxn, burned_reservation_txid, &reservation)?;
         Ok(replaced_outpoint)
     }
 
-    /// Apply batch ICANN registration
+    /// Apply batch ICANN registration (claiming unregistered names and/or
+    /// implicitly seizing existing ones).
     pub(in crate::state) fn apply_batch_icann(
         &self,
         rwtxn: &mut RwTxn,
         filled_tx: &FilledTransaction,
         batch_icann_data: &BatchIcannRegistrationData,
+        height: u32,
+        replaced_outpoints: LinkedHashMap<BitName, OutPoint>,
     ) -> Result<(), Error> {
-        let name_hashes = batch_icann_data.plain_names.iter().map(|name| {
-            let hash = blake3::hash(name.as_bytes());
-            BitName(Hash::from(hash))
-        });
-        let mut spent_bitnames = filled_tx.spent_bitnames();
-        for name_hash in name_hashes {
-            // search for the bitname to be registered as an ICANN domain
-            // exists in the inputs
-            let found_bitname = spent_bitnames.any(|(_, outpoint)| {
-                let bitname = outpoint.bitname()
-                    .expect("spent bitname input should correspond to a known name hash");
-                *bitname == name_hash
-            });
-            if found_bitname {
-                let mut bitname_data = self
-                    .bitnames
-                    .try_get(rwtxn, &name_hash)?
-                    .ok_or(Error::Missing { bitname: name_hash })?;
-                if bitname_data.is_icann {
-                    return Err(Error::AlreadyIcann { bitname: name_hash });
+        let txid = filled_tx.txid();
+        if !replaced_outpoints.is_empty() {
+            self.replaced_registrations.put(
+                rwtxn,
+                &txid,
+                &replaced_outpoints,
+            )?;
+        }
+        for name_hash in batch_icann_data.name_hashes() {
+            if let Some(mut current_data) =
+                self.bitnames.try_get(rwtxn, &name_hash)?
+            {
+                if !replaced_outpoints.contains_key(&name_hash) {
+                    return Err(Error::MissingRegistrationUtxo {
+                        bitname: name_hash,
+                    });
                 }
-                bitname_data.is_icann = true;
-                self.bitnames.put(rwtxn, &name_hash, &bitname_data)?;
+                current_data.apply_icann_seizure(txid, height);
+                self.bitnames.put(rwtxn, &name_hash, &current_data)?;
             } else {
-                return Err(Error::MissingBitNameInput { bitname: name_hash });
+                if replaced_outpoints.contains_key(&name_hash) {
+                    return Err(Error::Missing { bitname: name_hash });
+                }
+                let seq = self.next_seq(rwtxn)?;
+                self.seq_to_bitname.put(rwtxn, &seq, &name_hash)?;
+                let bitname_data = BitNameData::init_icann(txid, height, seq);
+                self.bitnames.put(rwtxn, &name_hash, &bitname_data)?;
             }
         }
         Ok(())
     }
 
-    /// Revert batch ICANN registration
+    /// Revert batch ICANN registration. Returns the incumbent outpoints whose
+    /// STXOs must be removed and whose UTXOs must be restored.
     pub(in crate::state) fn revert_batch_icann(
         &self,
         rwtxn: &mut RwTxn,
         filled_tx: &FilledTransaction,
         batch_icann_data: &BatchIcannRegistrationData,
-    ) -> Result<(), Error> {
-        let name_hashes = batch_icann_data.plain_names.iter().map(|name| {
-            let hash = blake3::hash(name.as_bytes());
-            BitName(Hash::from(hash))
-        });
-        let mut spent_bitnames = filled_tx.spent_bitnames();
-        for name_hash in name_hashes.into_iter().rev() {
-            // search for the bitname to be registered as an ICANN domain
-            // exists in the inputs
-            let found_bitname = spent_bitnames.any(|(_, outpoint)| {
-                let bitname = outpoint.bitname()
-                    .expect("spent bitname input should correspond to a known name hash");
-                *bitname == name_hash
-            });
-            if found_bitname {
-                let mut bitname_data = self
-                    .bitnames
-                    .try_get(rwtxn, &name_hash)?
-                    .ok_or(Error::Missing { bitname: name_hash })?;
-                assert!(!bitname_data.is_icann);
-                bitname_data.is_icann = false;
-                self.bitnames.put(rwtxn, &name_hash, &bitname_data)?;
+        height: u32,
+    ) -> Result<impl DoubleEndedIterator<Item = OutPoint> + use<>, Error> {
+        let txid = filled_tx.txid();
+        let replaced = self
+            .replaced_registrations
+            .try_get(rwtxn, &txid)?
+            .unwrap_or_default();
+        if !replaced.is_empty() {
+            let _ = self.replaced_registrations.delete(rwtxn, &txid)?;
+        }
+        for name_hash in batch_icann_data.name_hashes().rev() {
+            let mut current_data = self
+                .bitnames
+                .try_get(rwtxn, &name_hash)?
+                .ok_or(Error::Missing { bitname: name_hash })?;
+            if replaced.contains_key(&name_hash) {
+                current_data.revert_icann_seizure(txid, height);
+                self.bitnames.put(rwtxn, &name_hash, &current_data)?;
             } else {
-                return Err(Error::MissingBitNameInput { bitname: name_hash });
+                let seq_id = current_data.seq_id;
+                if !self.bitnames.delete(rwtxn, &name_hash)? {
+                    return Err(Error::Missing { bitname: name_hash });
+                }
+                let (_last_seq_id, latest_registered_bitname) = self
+                    .seq_to_bitname
+                    .last(rwtxn)?
+                    .expect("A registered bitname should have a seq id");
+                assert_eq!(latest_registered_bitname, name_hash);
+                if !self.seq_to_bitname.delete(rwtxn, &seq_id)? {
+                    return Err(Error::Missing { bitname: name_hash });
+                }
             }
         }
-        Ok(())
+        Ok(replaced.into_iter().map(|(_, outpoint)| outpoint))
     }
 }

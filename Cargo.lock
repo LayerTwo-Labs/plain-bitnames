@@ -4808,7 +4808,7 @@ checksum = "7edddbd0b52d732b21ad9a5fab5c704c14cd949e5e9a1ec5929a24fded1b904c"
 
 [[package]]
 name = "plain_bitnames"
-version = "0.20.0"
+version = "0.21.0-alpha"
 dependencies = [
  "addr",
  "anyhow",
@@ -4833,7 +4833,6 @@ dependencies = [
  "heed",
  "hickory-resolver",
  "jsonrpsee",
- "nonempty",
  "parking_lot 0.12.5",
  "plain_bitnames_types",
  "prost",
@@ -4870,7 +4869,7 @@ dependencies = [
 
 [[package]]
 name = "plain_bitnames_app"
-version = "0.20.0"
+version = "0.21.0-alpha"
 dependencies = [
  "anyhow",
  "bincode",
@@ -4916,7 +4915,7 @@ dependencies = [
 
 [[package]]
 name = "plain_bitnames_app_cli"
-version = "0.20.0"
+version = "0.21.0-alpha"
 dependencies = [
  "anyhow",
  "bitcoin",
@@ -4941,7 +4940,7 @@ dependencies = [
 
 [[package]]
 name = "plain_bitnames_app_rpc_api"
-version = "0.20.0"
+version = "0.21.0-alpha"
 dependencies = [
  "anyhow",
  "bitcoin",
@@ -4958,7 +4957,7 @@ dependencies = [
 
 [[package]]
 name = "plain_bitnames_integration_tests"
-version = "0.20.0"
+version = "0.21.0-alpha"
 dependencies = [
  "anyhow",
  "bip300301_enforcer_integration_tests",
@@ -4975,6 +4974,7 @@ dependencies = [
  "libtest-mimic",
  "plain_bitnames",
  "plain_bitnames_app_rpc_api",
+ "rand 0.10.1",
  "rcgen",
  "reserve-port",
  "thiserror 2.0.19",
@@ -4987,7 +4987,7 @@ dependencies = [
 
 [[package]]
 name = "plain_bitnames_types"
-version = "0.20.0"
+version = "0.21.0-alpha"
 dependencies = [
  "aes-gcm",
  "anyhow",

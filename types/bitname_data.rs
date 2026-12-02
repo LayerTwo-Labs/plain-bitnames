@@ -318,3 +318,16 @@ pub struct BitNameDataUpdates {
     #[schema(schema_with = <Update<u64> as PartialSchema>::schema)]
     pub paymail_fee_sats: Update<u64>,
 }
+
+impl BitNameDataUpdates {
+    /// Updates that delete all mutable BitName data fields.
+    pub fn delete_all() -> Self {
+        Self {
+            commitment: Update::Delete,
+            socket_addr_v4: Update::Delete,
+            socket_addr_v6: Update::Delete,
+            xpubkey: Update::Delete,
+            paymail_fee_sats: Update::Delete,
+        }
+    }
+}

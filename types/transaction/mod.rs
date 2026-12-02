@@ -2,6 +2,7 @@ use std::borrow::Borrow;
 
 use bitcoin::amount::CheckedSum;
 use borsh::{self, BorshSerialize};
+use nonempty::NonEmpty;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -44,15 +45,56 @@ pub enum InPoint {
     Withdrawal {
         m6id: M6id,
     },
+    /// Implicitly spent by a batch ICANN registration transaction
+    BatchIcann {
+        txid: Txid,
+    },
 }
 
 /// batch icann registration tx payload
 #[derive(BorshSerialize, Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub struct BatchIcannRegistrationData {
     /// Plaintext names of the bitnames to be registered as ICANN domains
-    pub plain_names: Vec<String>,
+    #[borsh(serialize_with = "util::borsh::serialize::non_empty")]
+    #[schema(value_type = Vec<String>, min_items = 1)]
+    pub plain_names: NonEmpty<String>,
     /// Signature over the batch icann registration tx
     pub signature: Box<Signature>,
+}
+
+impl BatchIcannRegistrationData {
+    /// Iterate over the BitName hashes corresponding to `plain_names`.
+    pub fn name_hashes(&self) -> impl DoubleEndedIterator<Item = BitName> + '_ {
+        self.plain_names.iter().map(|plain_name| {
+            let hash = blake3::hash(plain_name.as_bytes());
+            BitName(Hash::from(hash))
+        })
+    }
+
+    /// Canonical message hash signed by the batch ICANN authorizing key.
+    ///
+    /// Commits to `inputs` (in addition to `outputs` and `plain_names`) for
+    /// replay protection: because batch ICANN transactions must spend at least
+    /// one input UTXO, binding the signature to `inputs` prevents an old batch
+    /// ICANN signature from being replayed later to revert a domain's owner.
+    pub fn msg_hash(
+        inputs: &Inputs<OutPoint>,
+        outputs: &Outputs,
+        plain_names: &NonEmpty<String>,
+    ) -> Hash {
+        #[derive(BorshSerialize)]
+        struct MsgHashComponents<'a> {
+            inputs: &'a Inputs<OutPoint>,
+            outputs: &'a Outputs,
+            #[borsh(serialize_with = "util::borsh::serialize::non_empty")]
+            plain_names: &'a NonEmpty<String>,
+        }
+        hashes::hash(&MsgHashComponents {
+            inputs,
+            outputs,
+            plain_names,
+        })
+    }
 }
 
 #[allow(clippy::enum_variant_names)]
@@ -462,16 +504,22 @@ impl FilledTransaction {
     fn filled_bitname_output_content(
         &self,
     ) -> impl Iterator<Item = FilledOutputContent> + '_ {
-        // If this tx is a BitName registration, this is the content of the
-        // output corresponding to the newly created BitName, which must be
-        // the final BitName output.
-        let new_bitname_content: Option<FilledOutputContent> = self
+        // Newly created / implicitly seized BitNames appear after any
+        // explicitly spent BitName inputs.
+        let single_registration = self
             .registration_name_hash()
+            .map(FilledOutputContent::BitName)
+            .into_iter();
+        let batch_icann = self
+            .batch_icann_data()
+            .into_iter()
+            .flat_map(|data| data.name_hashes())
             .map(FilledOutputContent::BitName);
         self.spent_bitnames()
             .map(|(_, filled_output)| filled_output.content())
             .cloned()
-            .chain(new_bitname_content)
+            .chain(single_registration)
+            .chain(batch_icann)
     }
 
     /// compute the filled content for BitName reservation outputs
@@ -545,38 +593,6 @@ impl FilledTransaction {
                 })
             })
             .collect()
-    }
-
-    /// not all spent utxos require auth
-    pub fn spent_utxos_requiring_auth(&self) -> Vec<FilledOutput> {
-        if let Some(batch_icann_data) = self.batch_icann_data() {
-            let mut bitnames = batch_icann_data
-                .plain_names
-                .iter()
-                .map(|plain_name| {
-                    let hash = blake3::hash(plain_name.as_bytes());
-                    BitName(Hash::from(hash))
-                })
-                .peekable();
-            let mut spent_utxos = self.spent_utxos.clone();
-            spent_utxos.retain(|output| {
-                let Some(spent_bitname) = output.bitname() else {
-                    return true;
-                };
-                let Some(bitname) = bitnames.peek() else {
-                    return true;
-                };
-                if spent_bitname == bitname {
-                    let _ = bitnames.next();
-                    false
-                } else {
-                    true
-                }
-            });
-            spent_utxos
-        } else {
-            self.spent_utxos.clone()
-        }
     }
 }
 

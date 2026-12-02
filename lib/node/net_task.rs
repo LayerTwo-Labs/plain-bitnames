@@ -17,7 +17,6 @@ use futures::{
     },
     stream,
 };
-use nonempty::NonEmpty;
 use rand::{RngExt as _, SeedableRng, rngs::ChaCha20Rng};
 use sneed::{EnvError, RwTxn, RwTxnError};
 use tokio::task::{self, JoinHandle};
@@ -42,6 +41,7 @@ use crate::{
         BmmResult, Body, Header, Tip,
         authorization::BatchVerificationContext,
         net::{PeerAddress, ResolvedPeerAddress},
+        nonempty::NonEmpty,
         proto::mainchain::{self, Event as MainchainBlockEvent},
     },
     util::{ErrorChain, join_set},
