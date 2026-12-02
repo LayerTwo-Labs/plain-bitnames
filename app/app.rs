@@ -579,24 +579,31 @@ impl App {
                 Ok((outpoint, Some(height)))
             })
             .collect::<Result<_, node::Error>>()?;
-        let inpoints_to_block_heights: HashMap<_, _> =
-            bitname_stxos.values()
-                .map(|spent_output| {
+        let inpoints_to_block_heights: HashMap<_, _> = bitname_stxos
+            .values()
+            .map(|spent_output| {
                 let txid = match spent_output.inpoint {
-                    InPoint::Regular { txid, vin:_ } => txid,
-                    _ => panic!(
-                        "Impossible: bitname inpoint can only refer to regular tx"
-                    )
+                    InPoint::Regular { txid, vin: _ }
+                    | InPoint::BatchIcann { txid } => txid,
+                    InPoint::Withdrawal { .. } => panic!(
+                        "Impossible: bitname inpoint cannot refer to withdrawal"
+                    ),
                 };
                 let inclusions = self.node.get_tx_inclusions(txid)?;
-                let Some(block_hash) = inclusions.into_keys().map(Ok).transpose_into_fallible().find(|block_hash| {
-                    self.node.is_descendant(*block_hash, tip)
-                })? else {
+                let Some(block_hash) = inclusions
+                    .into_keys()
+                    .map(Ok)
+                    .transpose_into_fallible()
+                    .find(|block_hash| {
+                        self.node.is_descendant(*block_hash, tip)
+                    })?
+                else {
                     return Ok((spent_output.inpoint, None));
                 };
                 let height = self.node.get_height(block_hash)?;
                 Ok((spent_output.inpoint, Some(height)))
-            }).collect::<Result<_, node::Error>>()?;
+            })
+            .collect::<Result<_, node::Error>>()?;
         /* associate to each address, a set of pairs of bitname data and
         ownership period for the bitname. */
         let mut addrs_to_bitnames_ownership: HashMap<_, HashSet<_>> =

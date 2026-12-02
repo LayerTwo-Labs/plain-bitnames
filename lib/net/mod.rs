@@ -24,6 +24,7 @@ use crate::{
             DEFAULT_PORT, Peer, PeerAddress, PeerConnectionStatus,
             ResolvedPeerAddress,
         },
+        nonempty::NonEmpty,
     },
     util::ErrorChain,
 };
@@ -236,7 +237,7 @@ where
                 .collect();
             if let Some(last_addr) = addrs.pop() {
                 addrs.reverse();
-                let addrs = nonempty::NonEmpty {
+                let addrs = NonEmpty {
                     head: last_addr,
                     tail: addrs,
                 };

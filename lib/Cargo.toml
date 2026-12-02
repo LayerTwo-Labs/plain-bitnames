@@ -35,7 +35,6 @@ hashlink = { workspace = true, features = ["serde_impl"] }
 heed = { workspace = true }
 hickory-resolver = { workspace = true, features = ["system-config", "tokio"] }
 jsonrpsee = { workspace = true }
-nonempty = { workspace = true, features = ["serialize"] }
 parking_lot = { workspace = true }
 plain_bitnames_types = { path = "../types", features = ["heed"] }
 prost = { workspace = true }

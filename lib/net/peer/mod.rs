@@ -78,11 +78,11 @@ pub struct PeerState {
 }
 
 /// Oldest peer version that follows the same consensus rules as this node.
-/// 0.20.0-alpha changed BitName reservation and registration consensus rules,
+/// 0.21.0-alpha changed BatchIcann registration consensus rules,
 /// so chains from older peers do not validate.
 pub const MIN_PEER_VERSION: Version = Version {
     major: 0,
-    minor: 20,
+    minor: 21,
     patch: 0,
 };
 

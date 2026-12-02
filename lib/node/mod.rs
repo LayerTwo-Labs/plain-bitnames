@@ -214,7 +214,7 @@ where
             unsafe { env_open_opts.flags(fast_flags) };
             unsafe { Env::open(&env_open_opts, &env_path) }?
         };
-        let state = State::new(&env)?;
+        let state = State::new(&env, network)?;
         #[cfg(feature = "zmq")]
         let zmq_pub_handler = Arc::new(ZmqPubHandler::new(zmq_addr).await?);
         let archive = Archive::new(&env)?;
@@ -664,13 +664,46 @@ where
                     .delete(&mut rwtxn, transaction.transaction.txid())?;
                 continue;
             }
-            if transaction
-                .transaction
-                .registration_name_hash()
-                .is_some_and(|name| registration_names.contains(&name))
+            let claimed_names: Vec<_> = match &transaction.transaction.data {
+                Some(crate::types::TxData::BitNameRegistration {
+                    name_hash,
+                    ..
+                }) => vec![*name_hash],
+                Some(crate::types::TxData::BatchIcann(batch_icann_data)) => {
+                    batch_icann_data.name_hashes().collect()
+                }
+                Some(
+                    crate::types::TxData::BitNameReservation { .. }
+                    | crate::types::TxData::BitNameUpdate(_),
+                )
+                | None => Vec::new(),
+            };
+            if claimed_names
+                .iter()
+                .any(|name| registration_names.contains(name))
             {
                 // Blocks containing multiple registrations for one name are
                 // ambiguous. Leave the conflicting transaction for a later block.
+                continue;
+            }
+            let mut implicit_outpoints = Vec::new();
+            for name in &claimed_names {
+                if let Some(outpoint) = self
+                    .state
+                    .bitnames()
+                    .try_get_bitname_outpoint(&rwtxn, name)
+                    .map_err(state::Error::from)?
+                {
+                    implicit_outpoints.push(outpoint);
+                }
+            }
+            if implicit_outpoints
+                .iter()
+                .any(|outpoint| spent_utxos.contains(outpoint))
+            {
+                // Conflicts with an earlier transaction in this block that
+                // spends or replaces the incumbent BitName UTXO. Leave for a
+                // later block.
                 continue;
             }
             if self
@@ -712,11 +745,8 @@ where
                 )
                 .ok_or(AmountUnderflowError)?;
             spent_utxos.extend(filled_transaction.transaction.inputs());
-            if let Some(name) =
-                filled_transaction.transaction.registration_name_hash()
-            {
-                registration_names.insert(name);
-            }
+            spent_utxos.extend(implicit_outpoints);
+            registration_names.extend(claimed_names);
             returned_transactions.push(filled_transaction);
         }
         rwtxn.commit().map_err(RwTxnError::from)?;
