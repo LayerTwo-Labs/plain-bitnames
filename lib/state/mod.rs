@@ -12,15 +12,15 @@ use sneed::{
 use crate::{
     types::{
         Address, AmountOverflowError, Authorized, AuthorizedTransaction,
-        BatchIcannRegistrationData, BlockHash, Body, CoinbaseTxid,
+        BatchIcannRegistrationData, BitName, BlockHash, Body, CoinbaseTxid,
         FilledOutput, FilledTransaction, GetAddress as _, GetValue as _,
         Header, InPoint, M6id, MerkleRoot, Network, OutPoint, OutPointKey,
-        SpentOutput, Transaction, VERSION, Version, WithdrawalBundle,
+        SpentOutput, Transaction, TxData, VERSION, Version, WithdrawalBundle,
         WithdrawalBundleStatus,
         authorization::{self, BatchVerificationContext},
         constants,
         proto::mainchain::TwoWayPegData,
-        state::WithdrawalBundleInfo,
+        state::{BitNameReservationPosition, WithdrawalBundleInfo},
         transaction::outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
     },
     util::Watchable,
@@ -40,6 +40,22 @@ use rollback::{HeightStamped, RollBack};
 /// being submitted) and the construction of the next bundle.
 /// Also used as the submission timeout for pending bundles.
 pub const WITHDRAWAL_BUNDLE_FAILURE_GAP: u32 = 4;
+
+/// Tracks intra-block BitName state changes and spent outpoints while
+/// validating transactions sequentially in block order.
+#[derive(Default)]
+pub(crate) struct InBlockState {
+    /// Latest reservation position for BitNames registered, challenged, or
+    /// seized earlier in the block. `Some(pos)` for `BitNameRegistration`,
+    /// `None` for `BatchIcann`.
+    latest_reservation_positions:
+        HashMap<BitName, Option<BitNameReservationPosition>>,
+    /// Current UTXO outpoint for BitNames created, transferred, updated,
+    /// challenged, or seized earlier in the block.
+    current_bitname_outpoints: HashMap<BitName, OutPoint>,
+    /// Outpoints explicitly or implicitly spent earlier in the block.
+    spent_outpoints: HashSet<OutPoint>,
+}
 
 /// Prevalidated block data containing computed values from validation
 /// to avoid redundant computation during connection
@@ -483,6 +499,16 @@ impl State {
         prev_main_height: u32,
         tx: &FilledTransaction,
     ) -> Result<(), Error> {
+        self.validate_bitnames_with_overlay(rotxn, prev_main_height, tx, None)
+    }
+
+    fn validate_bitnames_with_overlay(
+        &self,
+        rotxn: &RoTxn,
+        prev_main_height: u32,
+        tx: &FilledTransaction,
+        in_block: Option<&InBlockState>,
+    ) -> Result<(), Error> {
         let n_bitname_inputs: usize = tx.spent_bitnames().count();
         let n_bitname_outputs: usize = tx.bitname_outputs().count();
         if tx.is_update() && (n_bitname_inputs < 1 || n_bitname_outputs < 1) {
@@ -507,11 +533,16 @@ impl State {
                 .ok_or(error::BitName::NoReservationForRegistration {
                     bitname: name_hash,
                 })?;
-            if let Some(incumbent) =
-                self.bitnames.try_get_bitname(rotxn, &name_hash)?
-            {
-                let Some(incumbent_reservation_position) =
-                    incumbent.reservation_positions.latest().data
+            let incumbent_position = match in_block.and_then(|state| {
+                state.latest_reservation_positions.get(&name_hash).copied()
+            }) {
+                Some(position) => Some(position),
+                None => self.bitnames.try_get_bitname(rotxn, &name_hash)?.map(
+                    |incumbent| incumbent.reservation_positions.latest().data,
+                ),
+            };
+            if let Some(incumbent_position) = incumbent_position {
+                let Some(incumbent_reservation_position) = incumbent_position
                 else {
                     return Err(Error::BitNameAlreadyRegistered { name_hash });
                 };
@@ -599,8 +630,8 @@ impl State {
                 .zip(batch_icann_data.name_hashes())
             {
                 if !seen_names.insert(name_hash) {
-                    return Err(Error::AmbiguousBitNameRegistration {
-                        name_hash,
+                    return Err(Error::DuplicateBatchIcannName {
+                        plain_name: plain_name.clone(),
                     });
                 }
                 // check ascii
@@ -728,8 +759,28 @@ impl State {
         prev_main_height: u32,
         tx: &FilledTransaction,
     ) -> Result<bitcoin::Amount, Error> {
+        self.validate_filled_transaction_with_overlay(
+            rotxn,
+            prev_main_height,
+            tx,
+            None,
+        )
+    }
+
+    fn validate_filled_transaction_with_overlay(
+        &self,
+        rotxn: &RoTxn,
+        prev_main_height: u32,
+        tx: &FilledTransaction,
+        in_block: Option<&InBlockState>,
+    ) -> Result<bitcoin::Amount, Error> {
         let () = self.validate_reservations(tx)?;
-        let () = self.validate_bitnames(rotxn, prev_main_height, tx)?;
+        let () = self.validate_bitnames_with_overlay(
+            rotxn,
+            prev_main_height,
+            tx,
+            in_block,
+        )?;
         let () = self.validate_batch_icann(rotxn, prev_main_height, tx)?;
         for (outpoint, filled_output) in tx.spent_inputs() {
             let () = self.validate_tx_input_maturity(
@@ -741,6 +792,121 @@ impl State {
             )?;
         }
         let fee = tx.fee()?;
+        Ok(fee)
+    }
+
+    /// Validate a filled transaction against `rotxn` plus any earlier
+    /// transactions already accepted into `in_block`, and atomically advance
+    /// `in_block` on success. Leaves `in_block` unchanged on error.
+    pub(crate) fn validate_and_apply_in_block(
+        &self,
+        rotxn: &RoTxn,
+        prev_main_height: u32,
+        tx: &FilledTransaction,
+        in_block: &mut InBlockState,
+    ) -> Result<bitcoin::Amount, Error> {
+        let mut tx_explicit_inputs = HashSet::with_capacity(tx.inputs().len());
+        for input in tx.inputs() {
+            if !tx_explicit_inputs.insert(*input)
+                || in_block.spent_outpoints.contains(input)
+            {
+                return Err(Error::UtxoDoubleSpent);
+            }
+        }
+        let fee = self.validate_filled_transaction_with_overlay(
+            rotxn,
+            prev_main_height,
+            tx,
+            Some(in_block),
+        )?;
+        let current_incumbent =
+            |bitname: &BitName| -> Result<Option<OutPoint>, Error> {
+                match in_block.current_bitname_outpoints.get(bitname) {
+                    Some(outpoint) => Ok(Some(*outpoint)),
+                    None => Ok(self
+                        .bitnames
+                        .try_get_bitname_outpoint(rotxn, bitname)?),
+                }
+            };
+        let mut tx_implicit_outpoints = Vec::new();
+        let mut registration_position: Option<(
+            BitName,
+            BitNameReservationPosition,
+        )> = None;
+        match tx.data() {
+            Some(TxData::BitNameRegistration { name_hash, .. }) => {
+                if let Some(incumbent) = current_incumbent(name_hash)? {
+                    if tx_explicit_inputs.contains(&incumbent)
+                        || in_block.spent_outpoints.contains(&incumbent)
+                    {
+                        return Err(Error::UtxoDoubleSpent);
+                    }
+                    tx_implicit_outpoints.push(incumbent);
+                }
+                let implied_commitment = tx
+                    .implied_reservation_commitment()
+                    .expect("a registration should have an implied commitment");
+                let burned_reservation_txid = tx
+                    .spent_reservations()
+                    .find_map(|(_, filled_output)| {
+                        let (txid, commitment) =
+                            filled_output.reservation_data()?;
+                        (*commitment == implied_commitment).then_some(txid)
+                    })
+                    .ok_or(error::BitName::NoReservationForRegistration {
+                        bitname: *name_hash,
+                    })?;
+                let reservation = self
+                    .bitnames
+                    .get_reservation(rotxn, burned_reservation_txid)?;
+                registration_position = Some((*name_hash, reservation.heights));
+            }
+            Some(TxData::BatchIcann(batch_icann_data)) => {
+                for name_hash in batch_icann_data.name_hashes() {
+                    if let Some(incumbent) = current_incumbent(&name_hash)? {
+                        if tx_explicit_inputs.contains(&incumbent)
+                            || in_block.spent_outpoints.contains(&incumbent)
+                        {
+                            return Err(Error::UtxoDoubleSpent);
+                        }
+                        tx_implicit_outpoints.push(incumbent);
+                    }
+                }
+            }
+            Some(
+                TxData::BitNameReservation { .. } | TxData::BitNameUpdate(_),
+            )
+            | None => (),
+        }
+        let filled_outputs = tx
+            .filled_outputs()
+            .ok_or(Error::FillTxOutputContentsFailed)?;
+        // Commit all mutations to `in_block` now that validation succeeded.
+        let txid = tx.txid();
+        in_block.spent_outpoints.extend(tx_explicit_inputs);
+        in_block.spent_outpoints.extend(tx_implicit_outpoints);
+        for (vout, output) in filled_outputs.iter().enumerate() {
+            if let Some(bitname) = output.bitname() {
+                in_block.current_bitname_outpoints.insert(
+                    *bitname,
+                    OutPoint::Regular {
+                        txid,
+                        vout: vout as u32,
+                    },
+                );
+            }
+        }
+        if let Some((name_hash, pos)) = registration_position {
+            in_block
+                .latest_reservation_positions
+                .insert(name_hash, Some(pos));
+        } else if let Some(batch_icann_data) = tx.batch_icann_data() {
+            for name_hash in batch_icann_data.name_hashes() {
+                in_block
+                    .latest_reservation_positions
+                    .insert(name_hash, None);
+            }
+        }
         Ok(fee)
     }
 

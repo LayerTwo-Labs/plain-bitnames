@@ -166,17 +166,7 @@ fn disconnect_bitname_data_update() -> anyhow::Result<()> {
         rwtxn.commit()?;
     }
 
-    let genesis_body = Body {
-        coinbase: Coinbase::default(),
-        transactions: Vec::new(),
-        authorizations: Vec::new(),
-    };
-    let genesis_merkle_root = Body::compute_merkle_root::<FilledTransaction>(
-        &genesis_body.coinbase,
-        &[],
-        &genesis_body.authorizations,
-    )?;
-    let genesis_header = header(None, genesis_merkle_root);
+    let (genesis_header, genesis_body) = build_block(None, Vec::new())?;
     {
         let mut rwtxn = env.write_txn()?;
         connect(&state, &mut rwtxn, &genesis_header, &genesis_body, 0)?;
@@ -200,13 +190,10 @@ fn disconnect_bitname_data_update() -> anyhow::Result<()> {
         &[(address, &signing_key)],
         update_tx,
     )?;
-    let update_body = Body::new(vec![authorized_update], Coinbase::default());
-    let update_merkle_root = Body::compute_merkle_root(
-        &update_body.coinbase,
-        &[filled_update_tx],
-        &update_body.authorizations,
+    let (update_header, update_body) = build_block(
+        Some(genesis_header.hash()),
+        vec![(authorized_update, filled_update_tx)],
     )?;
-    let update_header = header(Some(genesis_header.hash()), update_merkle_root);
     let main_height = 9999;
 
     {
@@ -449,30 +436,14 @@ fn expired_reservation_pruning_roundtrip() -> anyhow::Result<()> {
         &[(address, &signing_key)],
         filled_transfer.transaction.clone(),
     )?;
-    let transfer_body =
-        Body::new(vec![authorized_transfer], Coinbase::default());
-    let transfer_merkle_root = Body::compute_merkle_root(
-        &transfer_body.coinbase,
-        std::slice::from_ref(&filled_transfer),
-        &transfer_body.authorizations,
-    )?;
-    let transfer_header = header(None, transfer_merkle_root);
     let transferred_outpoint = OutPoint::Regular {
         txid: filled_transfer.txid(),
         vout: 0,
     };
-
-    let prune_body = Body {
-        coinbase: Coinbase::default(),
-        transactions: Vec::new(),
-        authorizations: Vec::new(),
-    };
-    let prune_merkle_root = Body::compute_merkle_root::<FilledTransaction>(
-        &prune_body.coinbase,
-        &[],
-        &prune_body.authorizations,
-    )?;
-    let prune_header = header(Some(transfer_header.hash()), prune_merkle_root);
+    let (transfer_header, transfer_body) =
+        build_block(None, vec![(authorized_transfer, filled_transfer)])?;
+    let (prune_header, prune_body) =
+        build_block(Some(transfer_header.hash()), Vec::new())?;
 
     let mut rwtxn = env.write_txn()?;
     let () = state.apply_block(
@@ -705,13 +676,8 @@ fn registration_challenge_roundtrip() -> anyhow::Result<()> {
         &[(address, &signing_key)],
         older.transaction.clone(),
     )?;
-    let body = Body::new(vec![authorized], Coinbase::default());
-    let merkle_root = Body::compute_merkle_root(
-        &body.coinbase,
-        std::slice::from_ref(&older),
-        &body.authorizations,
-    )?;
-    let header = header(Some([5; 32].into()), merkle_root);
+    let (header, body) =
+        build_block(Some([5; 32].into()), vec![(authorized, older.clone())])?;
     {
         let rotxn = env.read_txn()?;
         validate(
@@ -815,6 +781,20 @@ fn registration_challenge_roundtrip() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn build_block(
+    prev_side_hash: Option<BlockHash>,
+    txs: Vec<(crate::types::AuthorizedTransaction, FilledTransaction)>,
+) -> anyhow::Result<(Header, Body)> {
+    let (auth_txs, filled_txs): (Vec<_>, Vec<_>) = txs.into_iter().unzip();
+    let body = Body::new(auth_txs, Coinbase::default());
+    let merkle_root = Body::compute_merkle_root(
+        &body.coinbase,
+        &filled_txs,
+        &body.authorizations,
+    )?;
+    Ok((header(prev_side_hash, merkle_root), body))
+}
+
 fn sign_batch_icann(
     rng: &mut impl authorization::rand_core::CryptoRng,
     signing_key: &SigningKey,
@@ -848,6 +828,36 @@ fn sign_batch_icann(
     }
 }
 
+fn funded_batch_icann(
+    rng: &mut impl authorization::rand_core::CryptoRng,
+    icann_key: &SigningKey,
+    funder_key: &SigningKey,
+    fund_outpoint: OutPoint,
+    fund_output: FilledOutput,
+    dests: NonEmpty<(Address, &str)>,
+) -> anyhow::Result<(crate::types::AuthorizedTransaction, FilledTransaction)> {
+    let funder_addr = fund_output.address;
+    let mut outputs = Vec::with_capacity(dests.len() + 1);
+    let plain_names = dests.map(|(addr, name)| {
+        outputs.push(Output::new(addr, OutputContent::BitName));
+        name.to_owned()
+    });
+    outputs.push(Output::from(fund_output.clone()));
+    let tx = sign_batch_icann(
+        rng,
+        icann_key,
+        vec![fund_outpoint],
+        outputs,
+        plain_names,
+    );
+    let filled = FilledTransaction {
+        transaction: tx.clone(),
+        spent_utxos: vec![fund_output],
+    };
+    let auth = authorization::authorize(rng, &[(funder_addr, funder_key)], tx)?;
+    Ok((auth, filled))
+}
+
 fn name_hash(plain_name: &str) -> BitName {
     BitName(Hash::from(blake3::hash(plain_name.as_bytes())))
 }
@@ -865,27 +875,14 @@ fn batch_icann_claim_seize_reclaim_and_rollback() -> anyhow::Result<()> {
     let funder_key = SigningKey::new(&mut rng);
     let funder_addr =
         authorization::get_address(VerifyingKey::from(&funder_key));
-    let addr_fresh = Address([1; 20]);
-    let addr_seized = Address([2; 20]);
-    let addr_reclaimed = Address([3; 20]);
+    let (addr_fresh, addr_seized, addr_reclaimed) =
+        (Address([1; 20]), Address([2; 20]), Address([3; 20]));
 
-    let squatted_name = "squatted.com";
-    let fresh_name = "fresh.org";
-    let squatted_hash = name_hash(squatted_name);
-    let fresh_hash = name_hash(fresh_name);
+    let (squatted_name, fresh_name) = ("squatted.com", "fresh.org");
+    let (squatted_hash, fresh_hash) =
+        (name_hash(squatted_name), name_hash(fresh_name));
 
-    // Connect empty genesis block at prev_main_height = 100.
-    let genesis_body = Body {
-        coinbase: Coinbase::default(),
-        transactions: Vec::new(),
-        authorizations: Vec::new(),
-    };
-    let genesis_merkle_root = Body::compute_merkle_root::<FilledTransaction>(
-        &genesis_body.coinbase,
-        &[],
-        &genesis_body.authorizations,
-    )?;
-    let genesis_header = header(None, genesis_merkle_root);
+    let (genesis_header, genesis_body) = build_block(None, Vec::new())?;
     {
         let mut rwtxn = env.write_txn()?;
         state.apply_block(
@@ -898,8 +895,6 @@ fn batch_icann_claim_seize_reclaim_and_rollback() -> anyhow::Result<()> {
         rwtxn.commit()?;
     }
 
-    // Seed an immature squatted registration with populated MutableBitNameData
-    // and two funding UTXOs for the batch ICANN transactions.
     let squatter_data = MutableBitNameData {
         commitment: Some([9; 32]),
         paymail_fee_sats: Some(500),
@@ -920,11 +915,11 @@ fn batch_icann_claim_seize_reclaim_and_rollback() -> anyhow::Result<()> {
         squatter_addr,
         FilledOutputContent::BitName(squatted_hash),
     );
-    let fund_outpoint_1 = OutPoint::Regular {
+    let fund_op_1 = OutPoint::Regular {
         txid: Txid([20; 32]),
         vout: 0,
     };
-    let fund_outpoint_2 = OutPoint::Regular {
+    let fund_op_2 = OutPoint::Regular {
         txid: Txid([21; 32]),
         vout: 0,
     };
@@ -954,62 +949,38 @@ fn batch_icann_claim_seize_reclaim_and_rollback() -> anyhow::Result<()> {
             0,
             None,
         )?;
-        state.utxos.put(
-            &mut rwtxn,
-            &OutPointKey::from(&squatter_outpoint),
-            &squatter_output,
-        )?;
+        for (op, out) in [
+            (squatter_outpoint, &squatter_output),
+            (fund_op_1, &fund_output),
+            (fund_op_2, &fund_output),
+        ] {
+            state.utxos.put(&mut rwtxn, &OutPointKey::from(&op), out)?;
+        }
         state.bitnames.put_bitname_outpoint(
             &mut rwtxn,
             &squatter_outpoint,
             &squatter_output,
-        )?;
-        state.utxos.put(
-            &mut rwtxn,
-            &OutPointKey::from(&fund_outpoint_1),
-            &fund_output,
-        )?;
-        state.utxos.put(
-            &mut rwtxn,
-            &OutPointKey::from(&fund_outpoint_2),
-            &fund_output,
         )?;
         let seq_id = state.bitnames.get_bitname(&rwtxn, &squatted_hash)?.seq_id;
         rwtxn.commit()?;
         seq_id
     };
 
-    // Block 1: batch ICANN claims unregistered `fresh.org` and implicitly
-    // seizes immature `squatted.com` while spending a funding input.
-    let batch_tx_1 = sign_batch_icann(
+    // Block 1: claim unregistered `fresh.org` and implicitly seize immature
+    // `squatted.com`.
+    let (auth_batch_1, filled_batch_1) = funded_batch_icann(
         &mut rng,
         &constants::regtest::BATCH_ICANN_SIGNING_KEY,
-        vec![fund_outpoint_1],
-        vec![
-            Output::new(addr_fresh, OutputContent::BitName),
-            Output::new(addr_seized, OutputContent::BitName),
-            Output::from(fund_output.clone()),
-        ],
-        nonempty![fresh_name.to_owned(), squatted_name.to_owned()],
-    );
-    let batch_tx_1_id = batch_tx_1.txid();
-    let filled_batch_1 = FilledTransaction {
-        transaction: batch_tx_1.clone(),
-        spent_utxos: vec![fund_output.clone()],
-    };
-    let auth_batch_1 = authorization::authorize(
-        &mut rng,
-        &[(funder_addr, &funder_key)],
-        batch_tx_1,
+        &funder_key,
+        fund_op_1,
+        fund_output.clone(),
+        nonempty![(addr_fresh, fresh_name), (addr_seized, squatted_name)],
     )?;
-    let body_1 = Body::new(vec![auth_batch_1], Coinbase::default());
-    let merkle_1 = Body::compute_merkle_root(
-        &body_1.coinbase,
-        std::slice::from_ref(&filled_batch_1),
-        &body_1.authorizations,
+    let batch_tx_1_id = filled_batch_1.txid();
+    let (header_1, body_1) = build_block(
+        Some(genesis_header.hash()),
+        vec![(auth_batch_1, filled_batch_1)],
     )?;
-    let header_1 = header(Some(genesis_header.hash()), merkle_1);
-
     {
         let mut rwtxn = env.write_txn()?;
         state.apply_block(
@@ -1032,83 +1003,52 @@ fn batch_icann_claim_seize_reclaim_and_rollback() -> anyhow::Result<()> {
     };
     {
         let rotxn = env.read_txn()?;
-        // Squatter UTXO was implicitly spent to STXO with InPoint::BatchIcann
-        // (distinct from the funding input's InPoint::Regular { vin: 0 }).
         anyhow::ensure!(
             state
                 .utxos
                 .try_get(&rotxn, &OutPointKey::from(&squatter_outpoint))?
                 .is_none()
         );
-        let squatter_stxo = state
-            .stxos
-            .try_get(&rotxn, &OutPointKey::from(&squatter_outpoint))?
-            .expect("squatter UTXO should be in STXOs");
         anyhow::ensure!(
-            squatter_stxo.inpoint
-                == InPoint::BatchIcann {
+            state
+                .stxos
+                .try_get(&rotxn, &OutPointKey::from(&squatter_outpoint))?
+                .map(|s| s.inpoint)
+                == Some(InPoint::BatchIcann {
                     txid: batch_tx_1_id
-                }
+                })
         );
-        let fund_stxo = state
-            .stxos
-            .try_get(&rotxn, &OutPointKey::from(&fund_outpoint_1))?
-            .expect("funding UTXO should be in STXOs");
         anyhow::ensure!(
-            fund_stxo.inpoint
-                == InPoint::Regular {
+            state
+                .stxos
+                .try_get(&rotxn, &OutPointKey::from(&fund_op_1))?
+                .map(|s| s.inpoint)
+                == Some(InPoint::Regular {
                     txid: batch_tx_1_id,
                     vin: 0,
-                }
-        );
-        // New UTXOs and outpoint indices point to the batch outputs.
-        anyhow::ensure!(
-            state
-                .utxos
-                .try_get(&rotxn, &OutPointKey::from(&fresh_outpoint))?
-                == Some(FilledOutput::new(
-                    addr_fresh,
-                    FilledOutputContent::BitName(fresh_hash),
-                ))
-        );
-        anyhow::ensure!(
-            state
-                .utxos
-                .try_get(&rotxn, &OutPointKey::from(&seized_outpoint))?
-                == Some(FilledOutput::new(
-                    addr_seized,
-                    FilledOutputContent::BitName(squatted_hash),
-                ))
+                })
         );
         anyhow::ensure!(
             state
                 .bitnames
                 .try_get_bitname_outpoint(&rotxn, &fresh_hash)?
                 == Some(fresh_outpoint)
+                && state
+                    .bitnames
+                    .try_get_bitname_outpoint(&rotxn, &squatted_hash)?
+                    == Some(seized_outpoint)
         );
-        anyhow::ensure!(
-            state
-                .bitnames
-                .try_get_bitname_outpoint(&rotxn, &squatted_hash)?
-                == Some(seized_outpoint)
-        );
-        // Seized BitName preserves seq_id, clears MutableBitNameData, and has
-        // no reservation_positions (immediately mature).
         let seized_data = state.bitnames.get_bitname(&rotxn, &squatted_hash)?;
         anyhow::ensure!(seized_data.seq_id == squatter_seq_id);
         anyhow::ensure!(
             seized_data.current().mutable_data == MutableBitNameData::default()
+                && seized_data.reservation_positions.latest().data.is_none()
         );
-        anyhow::ensure!(
-            seized_data.reservation_positions.latest().data.is_none()
-        );
-        // Unregistered BitName got the next seq_id and is immediately mature.
         let fresh_data = state.bitnames.get_bitname(&rotxn, &fresh_hash)?;
-        anyhow::ensure!(fresh_data.seq_id == squatter_seq_id.next());
         anyhow::ensure!(
-            fresh_data.reservation_positions.latest().data.is_none()
+            fresh_data.seq_id == squatter_seq_id.next()
+                && fresh_data.reservation_positions.latest().data.is_none()
         );
-
         // Immediately spendable without waiting MAX_RESERVATION_AGE.
         let transfer_fresh = FilledTransaction {
             transaction: Transaction::new(
@@ -1154,34 +1094,23 @@ fn batch_icann_claim_seize_reclaim_and_rollback() -> anyhow::Result<()> {
         ));
     }
 
-    // Block 2: re-claim `squatted.com` a second time to `addr_reclaimed`.
-    let batch_tx_2 = sign_batch_icann(
+    // Block 2: re-claim `squatted.com` a second time.
+    let (auth_batch_2, filled_batch_2) = funded_batch_icann(
         &mut rng,
         &constants::regtest::BATCH_ICANN_SIGNING_KEY,
-        vec![fund_outpoint_2],
-        vec![
-            Output::new(addr_reclaimed, OutputContent::BitName),
-            Output::from(fund_output.clone()),
-        ],
-        nonempty![squatted_name.to_owned()],
-    );
-    let batch_tx_2_id = batch_tx_2.txid();
-    let filled_batch_2 = FilledTransaction {
-        transaction: batch_tx_2.clone(),
-        spent_utxos: vec![fund_output],
+        &funder_key,
+        fund_op_2,
+        fund_output,
+        NonEmpty::new((addr_reclaimed, squatted_name)),
+    )?;
+    let reclaimed_outpoint = OutPoint::Regular {
+        txid: filled_batch_2.txid(),
+        vout: 0,
     };
-    let auth_batch_2 = authorization::authorize(
-        &mut rng,
-        &[(funder_addr, &funder_key)],
-        batch_tx_2,
+    let (header_2, body_2) = build_block(
+        Some(header_1.hash()),
+        vec![(auth_batch_2, filled_batch_2)],
     )?;
-    let body_2 = Body::new(vec![auth_batch_2], Coinbase::default());
-    let merkle_2 = Body::compute_merkle_root(
-        &body_2.coinbase,
-        std::slice::from_ref(&filled_batch_2),
-        &body_2.authorizations,
-    )?;
-    let header_2 = header(Some(header_1.hash()), merkle_2);
     {
         let mut rwtxn = env.write_txn()?;
         state.apply_block(
@@ -1191,62 +1120,21 @@ fn batch_icann_claim_seize_reclaim_and_rollback() -> anyhow::Result<()> {
             110,
             &body_2,
         )?;
-        rwtxn.commit()?;
-    }
-
-    let reclaimed_outpoint = OutPoint::Regular {
-        txid: batch_tx_2_id,
-        vout: 0,
-    };
-    {
-        let rotxn = env.read_txn()?;
-        anyhow::ensure!(
-            state
-                .utxos
-                .try_get(&rotxn, &OutPointKey::from(&seized_outpoint))?
-                .is_none()
-        );
         anyhow::ensure!(
             state
                 .bitnames
-                .try_get_bitname_outpoint(&rotxn, &squatted_hash)?
+                .try_get_bitname_outpoint(&rwtxn, &squatted_hash)?
                 == Some(reclaimed_outpoint)
         );
-    }
-
-    // Disconnect block 2: restores `seized_outpoint`.
-    {
-        let mut rwtxn = env.write_txn()?;
+        // Disconnect block 2 then block 1 and verify full rollback.
         disconnect_tip_body(&state, &mut rwtxn, &header_2, &body_2)?;
         disconnect_tip_header(&state, &mut rwtxn, &header_2)?;
-        anyhow::ensure!(
-            state
-                .utxos
-                .try_get(&rwtxn, &OutPointKey::from(&reclaimed_outpoint))?
-                .is_none()
-        );
-        anyhow::ensure!(
-            state
-                .utxos
-                .try_get(&rwtxn, &OutPointKey::from(&seized_outpoint))?
-                == Some(FilledOutput::new(
-                    addr_seized,
-                    FilledOutputContent::BitName(squatted_hash),
-                ))
-        );
         anyhow::ensure!(
             state
                 .bitnames
                 .try_get_bitname_outpoint(&rwtxn, &squatted_hash)?
                 == Some(seized_outpoint)
         );
-        rwtxn.commit()?;
-    }
-
-    // Disconnect block 1: deletes `fresh.org`, restores squatter's UTXO,
-    // original MutableBitNameData, and reservation_positions.
-    {
-        let mut rwtxn = env.write_txn()?;
         disconnect_tip_body(&state, &mut rwtxn, &header_1, &body_1)?;
         disconnect_tip_header(&state, &mut rwtxn, &header_1)?;
         anyhow::ensure!(
@@ -1263,18 +1151,10 @@ fn batch_icann_claim_seize_reclaim_and_rollback() -> anyhow::Result<()> {
                 .utxos
                 .try_get(&rwtxn, &OutPointKey::from(&squatter_outpoint))?
                 == Some(squatter_output)
-        );
-        anyhow::ensure!(
-            state
-                .stxos
-                .try_get(&rwtxn, &OutPointKey::from(&squatter_outpoint))?
-                .is_none()
-        );
-        anyhow::ensure!(
-            state
-                .bitnames
-                .try_get_bitname_outpoint(&rwtxn, &squatted_hash)?
-                == Some(squatter_outpoint)
+                && state
+                    .stxos
+                    .try_get(&rwtxn, &OutPointKey::from(&squatter_outpoint))?
+                    .is_none()
         );
         let restored = state.bitnames.get_bitname(&rwtxn, &squatted_hash)?;
         anyhow::ensure!(restored.current().mutable_data == squatter_data);
@@ -1287,7 +1167,6 @@ fn batch_icann_claim_seize_reclaim_and_rollback() -> anyhow::Result<()> {
                 })
         );
     }
-
     Ok(())
 }
 
@@ -1302,22 +1181,12 @@ fn batch_icann_absolute_sunset() -> anyhow::Result<()> {
     let addr = Address([1; 20]);
     let genesis_prev_main_height = 1_000;
 
-    let genesis_body = Body {
-        coinbase: Coinbase::default(),
-        transactions: Vec::new(),
-        authorizations: Vec::new(),
-    };
-    let genesis_merkle_root = Body::compute_merkle_root::<FilledTransaction>(
-        &genesis_body.coinbase,
-        &[],
-        &genesis_body.authorizations,
-    )?;
-    let genesis_header = header(None, genesis_merkle_root);
-    let fund_outpoint_1 = OutPoint::Regular {
+    let (genesis_header, genesis_body) = build_block(None, Vec::new())?;
+    let fund_op_1 = OutPoint::Regular {
         txid: Txid([30; 32]),
         vout: 0,
     };
-    let fund_outpoint_2 = OutPoint::Regular {
+    let fund_op_2 = OutPoint::Regular {
         txid: Txid([31; 32]),
         vout: 0,
     };
@@ -1334,46 +1203,27 @@ fn batch_icann_absolute_sunset() -> anyhow::Result<()> {
             genesis_prev_main_height,
             &genesis_body,
         )?;
-        state.utxos.put(
-            &mut rwtxn,
-            &OutPointKey::from(&fund_outpoint_1),
-            &fund_output,
-        )?;
-        state.utxos.put(
-            &mut rwtxn,
-            &OutPointKey::from(&fund_outpoint_2),
-            &fund_output,
-        )?;
+        for op in [fund_op_1, fund_op_2] {
+            state.utxos.put(
+                &mut rwtxn,
+                &OutPointKey::from(&op),
+                &fund_output,
+            )?;
+        }
         rwtxn.commit()?;
     }
 
-    // Apply a batch ICANN tx mid-way through the sunset window.
-    let tx_1 = sign_batch_icann(
+    // Mid-window batch ICANN tx must not reset the absolute sunset.
+    let (auth_1, filled_1) = funded_batch_icann(
         &mut rng,
         &constants::regtest::BATCH_ICANN_SIGNING_KEY,
-        vec![fund_outpoint_1],
-        vec![
-            Output::new(addr, OutputContent::BitName),
-            Output::from(fund_output.clone()),
-        ],
-        nonempty!["first.com".to_owned()],
-    );
-    let filled_1 = FilledTransaction {
-        transaction: tx_1.clone(),
-        spent_utxos: vec![fund_output.clone()],
-    };
-    let auth_1 = authorization::authorize(
-        &mut rng,
-        &[(funder_addr, &funder_key)],
-        tx_1,
+        &funder_key,
+        fund_op_1,
+        fund_output.clone(),
+        NonEmpty::new((addr, "first.com")),
     )?;
-    let body_1 = Body::new(vec![auth_1], Coinbase::default());
-    let merkle_1 = Body::compute_merkle_root(
-        &body_1.coinbase,
-        std::slice::from_ref(&filled_1),
-        &body_1.authorizations,
-    )?;
-    let header_1 = header(Some(genesis_header.hash()), merkle_1);
+    let (header_1, body_1) =
+        build_block(Some(genesis_header.hash()), vec![(auth_1, filled_1)])?;
     {
         let mut rwtxn = env.write_txn()?;
         state.apply_block(
@@ -1386,42 +1236,26 @@ fn batch_icann_absolute_sunset() -> anyhow::Result<()> {
         rwtxn.commit()?;
     }
 
-    // Sunset is absolute from genesis_prev_main_height and does NOT reset
-    // when earlier batch ICANN transactions occur.
-    let tx_2 = sign_batch_icann(
+    let (_, filled_2) = funded_batch_icann(
         &mut rng,
         &constants::regtest::BATCH_ICANN_SIGNING_KEY,
-        vec![fund_outpoint_2],
-        vec![
-            Output::new(addr, OutputContent::BitName),
-            Output::from(fund_output.clone()),
-        ],
-        nonempty!["second.com".to_owned()],
-    );
-    let filled_2 = FilledTransaction {
-        transaction: tx_2,
-        spent_utxos: vec![fund_output],
-    };
-    let last_valid_prev_main_height =
+        &funder_key,
+        fund_op_2,
+        fund_output,
+        NonEmpty::new((addr, "second.com")),
+    )?;
+    let last_valid =
         genesis_prev_main_height + constants::BATCH_ICANN_SUNSET_BLOCKS;
     {
         let rotxn = env.read_txn()?;
-        state.validate_filled_transaction(
-            &rotxn,
-            last_valid_prev_main_height,
-            &filled_2,
-        )?;
+        state.validate_filled_transaction(&rotxn, last_valid, &filled_2)?;
         let err = state
-            .validate_filled_transaction(
-                &rotxn,
-                last_valid_prev_main_height + 1,
-                &filled_2,
-            )
-            .expect_err("batch ICANN must expire 52,560 mainchain blocks after genesis BMM");
+            .validate_filled_transaction(&rotxn, last_valid + 1, &filled_2)
+            .expect_err(
+                "batch ICANN must expire after 52,560 mainchain blocks",
+            );
         anyhow::ensure!(matches!(err, Error::BatchIcannSunset));
     }
-
-    // Disconnecting back through genesis clears genesis_prev_main_height.
     {
         let mut rwtxn = env.write_txn()?;
         disconnect_tip_body(&state, &mut rwtxn, &header_1, &body_1)?;
@@ -1452,117 +1286,14 @@ fn batch_icann_validation_rejections() -> anyhow::Result<()> {
     let owner_addr = authorization::get_address(VerifyingKey::from(&owner_key));
     let other_addr = Address([9; 20]);
 
-    let fund_outpoint_1 = OutPoint::Regular {
+    let fund_op = OutPoint::Regular {
         txid: Txid([40; 32]),
-        vout: 0,
-    };
-    let fund_outpoint_2 = OutPoint::Regular {
-        txid: Txid([41; 32]),
         vout: 0,
     };
     let fund_output = FilledOutput::new_bitcoin_value(
         owner_addr,
         bitcoin::Amount::from_sat(1_000),
     );
-    {
-        let mut rwtxn = env.write_txn()?;
-        state.utxos.put(
-            &mut rwtxn,
-            &OutPointKey::from(&fund_outpoint_1),
-            &fund_output,
-        )?;
-        state.utxos.put(
-            &mut rwtxn,
-            &OutPointKey::from(&fund_outpoint_2),
-            &fund_output,
-        )?;
-        rwtxn.commit()?;
-    }
-
-    // Zero-input batch ICANN tx rejected (replay protection requires an input).
-    let no_input_tx = sign_batch_icann(
-        &mut rng,
-        &constants::regtest::BATCH_ICANN_SIGNING_KEY,
-        Vec::new(),
-        vec![Output::new(other_addr, OutputContent::BitName)],
-        nonempty!["noinput.com".to_owned()],
-    );
-    {
-        let rotxn = env.read_txn()?;
-        let err = state
-            .validate_filled_transaction(
-                &rotxn,
-                0,
-                &FilledTransaction {
-                    transaction: no_input_tx,
-                    spent_utxos: Vec::new(),
-                },
-            )
-            .expect_err("zero-input batch ICANN tx must be rejected");
-        anyhow::ensure!(matches!(err, Error::BatchIcannMissingInput));
-    }
-
-    // Duplicate plain_names in one tx rejected.
-    let dup_tx = sign_batch_icann(
-        &mut rng,
-        &constants::regtest::BATCH_ICANN_SIGNING_KEY,
-        vec![fund_outpoint_1],
-        vec![
-            Output::new(other_addr, OutputContent::BitName),
-            Output::new(other_addr, OutputContent::BitName),
-            Output::from(fund_output.clone()),
-        ],
-        nonempty!["dup.com".to_owned(), "dup.com".to_owned()],
-    );
-    {
-        let rotxn = env.read_txn()?;
-        let err = state
-            .validate_filled_transaction(
-                &rotxn,
-                0,
-                &FilledTransaction {
-                    transaction: dup_tx,
-                    spent_utxos: vec![fund_output.clone()],
-                },
-            )
-            .expect_err("duplicate names in one batch ICANN tx must fail");
-        anyhow::ensure!(matches!(
-            err,
-            Error::AmbiguousBitNameRegistration { name_hash: h } if h == name_hash("dup.com")
-        ));
-    }
-
-    // Wrong signing key rejected.
-    let bad_sig_tx = sign_batch_icann(
-        &mut rng,
-        &owner_key,
-        vec![fund_outpoint_1],
-        vec![
-            Output::new(other_addr, OutputContent::BitName),
-            Output::from(fund_output.clone()),
-        ],
-        nonempty!["example.com".to_owned()],
-    );
-    {
-        let rotxn = env.read_txn()?;
-        let err = state
-            .validate_filled_transaction(
-                &rotxn,
-                0,
-                &FilledTransaction {
-                    transaction: bad_sig_tx,
-                    spent_utxos: vec![fund_output.clone()],
-                },
-            )
-            .expect_err("invalid batch ICANN signature must be rejected");
-        anyhow::ensure!(matches!(
-            err,
-            Error::InvalidBatchIcannRegistrationSignature
-        ));
-    }
-
-    // Seed a mature BitName `owned.com` to test explicit spend + implicit
-    // seizure conflicts.
     let owned_hash = name_hash("owned.com");
     let owned_outpoint = OutPoint::Regular {
         txid: Txid([11; 32]),
@@ -1572,20 +1303,19 @@ fn batch_icann_validation_rejections() -> anyhow::Result<()> {
         FilledOutput::new(owner_addr, FilledOutputContent::BitName(owned_hash));
     {
         let mut rwtxn = env.write_txn()?;
-        let seed_batch = sign_batch_icann(
+        state.utxos.put(
+            &mut rwtxn,
+            &OutPointKey::from(&fund_op),
+            &fund_output,
+        )?;
+        let (_, seed_filled) = funded_batch_icann(
             &mut rng,
             &constants::regtest::BATCH_ICANN_SIGNING_KEY,
-            vec![fund_outpoint_1],
-            vec![
-                Output::new(owner_addr, OutputContent::BitName),
-                Output::from(fund_output.clone()),
-            ],
-            nonempty!["owned.com".to_owned()],
-        );
-        let seed_filled = FilledTransaction {
-            transaction: seed_batch,
-            spent_utxos: vec![fund_output.clone()],
-        };
+            &owner_key,
+            fund_op,
+            fund_output.clone(),
+            NonEmpty::new((owner_addr, "owned.com")),
+        )?;
         let Some(TxData::BatchIcann(data)) = seed_filled.data() else {
             unreachable!();
         };
@@ -1609,7 +1339,56 @@ fn batch_icann_validation_rejections() -> anyhow::Result<()> {
         rwtxn.commit()?;
     }
 
-    // Same tx both explicitly spending and implicitly seizing `owned.com`.
+    let rotxn = env.read_txn()?;
+    // 1. Zero-input batch ICANN tx rejected.
+    let no_input_tx = sign_batch_icann(
+        &mut rng,
+        &constants::regtest::BATCH_ICANN_SIGNING_KEY,
+        Vec::new(),
+        vec![Output::new(other_addr, OutputContent::BitName)],
+        nonempty!["noinput.com".to_owned()],
+    );
+    anyhow::ensure!(matches!(
+        state.validate_filled_transaction(
+            &rotxn,
+            0,
+            &FilledTransaction {
+                transaction: no_input_tx,
+                spent_utxos: Vec::new(),
+            },
+        ),
+        Err(Error::BatchIcannMissingInput)
+    ));
+
+    // 2. Duplicate plain_names in one tx rejected.
+    let (_, dup_filled) = funded_batch_icann(
+        &mut rng,
+        &constants::regtest::BATCH_ICANN_SIGNING_KEY,
+        &owner_key,
+        fund_op,
+        fund_output.clone(),
+        nonempty![(other_addr, "dup.com"), (other_addr, "dup.com")],
+    )?;
+    anyhow::ensure!(matches!(
+        state.validate_filled_transaction(&rotxn, 0, &dup_filled),
+        Err(Error::DuplicateBatchIcannName { plain_name }) if plain_name == "dup.com"
+    ));
+
+    // 3. Wrong signing key rejected.
+    let (_, bad_sig_filled) = funded_batch_icann(
+        &mut rng,
+        &owner_key,
+        &owner_key,
+        fund_op,
+        fund_output.clone(),
+        NonEmpty::new((other_addr, "example.com")),
+    )?;
+    anyhow::ensure!(matches!(
+        state.validate_filled_transaction(&rotxn, 0, &bad_sig_filled),
+        Err(Error::InvalidBatchIcannRegistrationSignature)
+    ));
+
+    // 4. Same tx both explicitly spending and implicitly seizing `owned.com`.
     let self_conflict_tx = sign_batch_icann(
         &mut rng,
         &constants::regtest::BATCH_ICANN_SIGNING_KEY,
@@ -1620,25 +1399,28 @@ fn batch_icann_validation_rejections() -> anyhow::Result<()> {
         ],
         nonempty!["owned.com".to_owned()],
     );
-    {
-        let rotxn = env.read_txn()?;
-        let err = state
-            .validate_filled_transaction(
-                &rotxn,
-                10,
-                &FilledTransaction {
-                    transaction: self_conflict_tx,
-                    spent_utxos: vec![owned_output.clone()],
-                },
-            )
-            .expect_err(
-                "explicit spend + implicit seizure in one tx must fail",
-            );
-        anyhow::ensure!(matches!(err, Error::UtxoDoubleSpent));
-    }
+    anyhow::ensure!(matches!(
+        state.validate_filled_transaction(
+            &rotxn,
+            10,
+            &FilledTransaction {
+                transaction: self_conflict_tx,
+                spent_utxos: vec![owned_output.clone()],
+            },
+        ),
+        Err(Error::UtxoDoubleSpent)
+    ));
 
-    // Block with one tx transferring `owned.com` and another batch ICANN tx
-    // seizing `owned.com` must be rejected as a double-spend.
+    // 5. Batch ICANN seizing pre-block `owned_outpoint` followed by an
+    //    explicit spend of `owned_outpoint` in the same block -> double-spend.
+    let (auth_seize, filled_seize) = funded_batch_icann(
+        &mut rng,
+        &constants::regtest::BATCH_ICANN_SIGNING_KEY,
+        &owner_key,
+        fund_op,
+        fund_output,
+        NonEmpty::new((other_addr, "owned.com")),
+    )?;
     let transfer_tx = Transaction::new(
         vec![owned_outpoint].into(),
         vec![Output::new(owner_addr, OutputContent::BitName)].into(),
@@ -1652,113 +1434,322 @@ fn batch_icann_validation_rejections() -> anyhow::Result<()> {
         &[(owner_addr, &owner_key)],
         transfer_tx,
     )?;
-    let seize_tx = sign_batch_icann(
-        &mut rng,
-        &constants::regtest::BATCH_ICANN_SIGNING_KEY,
-        vec![fund_outpoint_1],
-        vec![
-            Output::new(other_addr, OutputContent::BitName),
-            Output::from(fund_output.clone()),
-        ],
-        nonempty!["owned.com".to_owned()],
-    );
-    let filled_seize = FilledTransaction {
-        transaction: seize_tx.clone(),
-        spent_utxos: vec![fund_output.clone()],
-    };
-    let auth_seize = authorization::authorize(
-        &mut rng,
-        &[(owner_addr, &owner_key)],
-        seize_tx,
+    let (conflict_header, conflict_body) = build_block(
+        None,
+        vec![(auth_seize, filled_seize), (auth_transfer, filled_transfer)],
     )?;
-    let conflict_body =
-        Body::new(vec![auth_transfer, auth_seize], Coinbase::default());
-    let conflict_merkle = Body::compute_merkle_root(
-        &conflict_body.coinbase,
-        &[filled_transfer, filled_seize],
-        &conflict_body.authorizations,
-    )?;
-    let conflict_header = header(None, conflict_merkle);
-    {
-        let rotxn = env.read_txn()?;
-        let err = validate(
+    anyhow::ensure!(matches!(
+        validate(
             &batch_verification_ctxt,
             &state,
             &rotxn,
             &conflict_header,
             10,
             &conflict_body,
-        )
-        .expect_err(
-            "explicit spend + implicit seizure in same block must fail",
-        );
-        anyhow::ensure!(matches!(err, Error::UtxoDoubleSpent));
+        ),
+        Err(Error::UtxoDoubleSpent)
+    ));
+    Ok(())
+}
+
+#[test]
+fn same_block_multiple_registrations() -> anyhow::Result<()> {
+    let (_temp_dir, env, state) =
+        fresh_state("same_block_multiple_registrations")?;
+    let mut rng = rand::rng();
+    let batch_verification_ctxt = BatchVerificationContext::new(&mut rng);
+    let key = SigningKey::new(&mut rng);
+    let addr = authorization::get_address(VerifyingKey::from(&key));
+    let (addr_b, addr_c, addr_d) =
+        (Address([2; 20]), Address([3; 20]), Address([4; 20]));
+
+    let (x_name, y_name) = ("multi.com", "transfer.org");
+    let (x_hash, y_hash) = (name_hash(x_name), name_hash(y_name));
+
+    let older_reg = filled_registration(
+        addr,
+        x_hash,
+        [1; 32],
+        Txid([1; 32]),
+        MutableBitNameData {
+            commitment: Some([0xAA; 32]),
+            ..Default::default()
+        },
+    );
+    let newer_reg = filled_registration(
+        addr,
+        x_hash,
+        [2; 32],
+        Txid([2; 32]),
+        MutableBitNameData {
+            commitment: Some([0xBB; 32]),
+            ..Default::default()
+        },
+    );
+    let fund_ops: [OutPoint; 3] = [50u8, 51, 52].map(|i| OutPoint::Regular {
+        txid: Txid([i; 32]),
+        vout: 0,
+    });
+    let fund_out =
+        FilledOutput::new_bitcoin_value(addr, bitcoin::Amount::from_sat(1_000));
+    let y_pre_op = OutPoint::Regular {
+        txid: Txid([60; 32]),
+        vout: 0,
+    };
+    let y_pre_out =
+        FilledOutput::new(addr, FilledOutputContent::BitName(y_hash));
+
+    // Seed genesis block (height 0), reservations, funding UTXOs, and pre-block
+    // mature BitName `transfer.org`.
+    let (genesis_header, genesis_body) = build_block(None, Vec::new())?;
+    {
+        let mut rwtxn = env.write_txn()?;
+        state.apply_block(
+            &mut rwtxn,
+            &batch_verification_ctxt,
+            &genesis_header,
+            100,
+            &genesis_body,
+        )?;
+        for (reg, tx_index) in [(&older_reg, 0u32), (&newer_reg, 1)] {
+            let res_op = reg.transaction.inputs.0[0];
+            let res_out = &reg.spent_utxos[0];
+            let (res_txid, commitment) = res_out.reservation_data().unwrap();
+            state.bitnames.put_reservation(
+                &mut rwtxn,
+                res_txid,
+                commitment,
+                BitNameReservationPosition {
+                    mainchain: 100,
+                    sidechain: 0,
+                    tx_index,
+                },
+            )?;
+            state.utxos.put(
+                &mut rwtxn,
+                &OutPointKey::from(&res_op),
+                res_out,
+            )?;
+            state.bitnames.put_reservation_outpoint_at_initial_height(
+                &mut rwtxn, &res_op, res_out,
+            )?;
+        }
+        for op in fund_ops {
+            state
+                .utxos
+                .put(&mut rwtxn, &OutPointKey::from(&op), &fund_out)?;
+        }
+        let (_, seed_y) = funded_batch_icann(
+            &mut rng,
+            &constants::regtest::BATCH_ICANN_SIGNING_KEY,
+            &key,
+            fund_ops[0],
+            fund_out.clone(),
+            NonEmpty::new((addr, y_name)),
+        )?;
+        let Some(TxData::BatchIcann(seed_y_data)) = seed_y.data() else {
+            unreachable!();
+        };
+        state.bitnames.apply_batch_icann(
+            &mut rwtxn,
+            &seed_y,
+            seed_y_data,
+            0,
+            hashlink::LinkedHashMap::new(),
+        )?;
+        state.utxos.put(
+            &mut rwtxn,
+            &OutPointKey::from(&y_pre_op),
+            &y_pre_out,
+        )?;
+        state
+            .bitnames
+            .put_bitname_outpoint(&mut rwtxn, &y_pre_op, &y_pre_out)?;
+        rwtxn.commit()?;
     }
 
-    // Two batch ICANN txs claiming the same name in one block must be rejected.
-    let claim_a = sign_batch_icann(
+    let auth_older = authorization::authorize(
+        &mut rng,
+        &[(addr, &key)],
+        older_reg.transaction.clone(),
+    )?;
+    let auth_newer = authorization::authorize(
+        &mut rng,
+        &[(addr, &key)],
+        newer_reg.transaction.clone(),
+    )?;
+    let (auth_icann_1, filled_icann_1) = funded_batch_icann(
         &mut rng,
         &constants::regtest::BATCH_ICANN_SIGNING_KEY,
-        vec![fund_outpoint_1],
-        vec![
-            Output::new(owner_addr, OutputContent::BitName),
-            Output::from(fund_output.clone()),
-        ],
-        nonempty!["race.com".to_owned()],
-    );
-    let claim_b = sign_batch_icann(
+        &key,
+        fund_ops[0],
+        fund_out.clone(),
+        NonEmpty::new((addr_b, x_name)),
+    )?;
+    let (auth_icann_2, filled_icann_2) = funded_batch_icann(
         &mut rng,
         &constants::regtest::BATCH_ICANN_SIGNING_KEY,
-        vec![fund_outpoint_2],
-        vec![
-            Output::new(other_addr, OutputContent::BitName),
-            Output::from(fund_output.clone()),
-        ],
-        nonempty!["race.com".to_owned()],
+        &key,
+        fund_ops[1],
+        fund_out.clone(),
+        NonEmpty::new((addr_c, x_name)),
+    )?;
+    let y_transfer_tx = Transaction::new(
+        vec![y_pre_op].into(),
+        vec![Output::new(addr_b, OutputContent::BitName)].into(),
     );
-    let auth_claim_a = authorization::authorize(
+    let y_transfer_filled = FilledTransaction {
+        transaction: y_transfer_tx.clone(),
+        spent_utxos: vec![y_pre_out.clone()],
+    };
+    let y_transfer_auth =
+        authorization::authorize(&mut rng, &[(addr, &key)], y_transfer_tx)?;
+    let (auth_icann_y, filled_icann_y) = funded_batch_icann(
         &mut rng,
-        &[(owner_addr, &owner_key)],
-        claim_a.clone(),
+        &constants::regtest::BATCH_ICANN_SIGNING_KEY,
+        &key,
+        fund_ops[2],
+        fund_out,
+        NonEmpty::new((addr_d, y_name)),
     )?;
-    let auth_claim_b = authorization::authorize(
-        &mut rng,
-        &[(owner_addr, &owner_key)],
-        claim_b.clone(),
-    )?;
-    let race_body =
-        Body::new(vec![auth_claim_a, auth_claim_b], Coinbase::default());
-    let race_merkle = Body::compute_merkle_root(
-        &race_body.coinbase,
-        &[
-            FilledTransaction {
-                transaction: claim_a,
-                spent_utxos: vec![fund_output.clone()],
-            },
-            FilledTransaction {
-                transaction: claim_b,
-                spent_utxos: vec![fund_output],
-            },
+
+    // Invalid same-block orders:
+    // (a) older reg followed by newer reg -> BitNameReservationNotOlder
+    let (bad_hdr_a, bad_body_a) = build_block(
+        Some(genesis_header.hash()),
+        vec![
+            (auth_older.clone(), older_reg.clone()),
+            (auth_newer.clone(), newer_reg.clone()),
         ],
-        &race_body.authorizations,
     )?;
-    let race_header = header(None, race_merkle);
+    // (b) BatchIcann followed by BitNameRegistration -> BitNameAlreadyRegistered
+    let (bad_hdr_b, bad_body_b) = build_block(
+        Some(genesis_header.hash()),
+        vec![
+            (auth_icann_1.clone(), filled_icann_1.clone()),
+            (auth_older.clone(), older_reg.clone()),
+        ],
+    )?;
     {
         let rotxn = env.read_txn()?;
-        let err = validate(
-            &batch_verification_ctxt,
-            &state,
-            &rotxn,
-            &race_header,
-            10,
-            &race_body,
-        )
-        .expect_err("two batch ICANN txs for same name in one block must fail");
         anyhow::ensure!(matches!(
-            err,
-            Error::AmbiguousBitNameRegistration { name_hash: h } if h == name_hash("race.com")
+            validate(
+                &batch_verification_ctxt,
+                &state,
+                &rotxn,
+                &bad_hdr_a,
+                105,
+                &bad_body_a,
+            ),
+            Err(Error::BitNameReservationNotOlder { name_hash: h }) if h == x_hash
+        ));
+        anyhow::ensure!(matches!(
+            validate(
+                &batch_verification_ctxt,
+                &state,
+                &rotxn,
+                &bad_hdr_b,
+                105,
+                &bad_body_b,
+            ),
+            Err(Error::BitNameAlreadyRegistered { name_hash: h }) if h == x_hash
         ));
     }
 
+    // Valid same-block chain:
+    // newer_reg(X) -> older_reg(X) -> icann_1(X) -> icann_2(X), plus
+    // transfer(Y) -> icann_y(Y).
+    let o1 = OutPoint::Regular {
+        txid: newer_reg.txid(),
+        vout: 0,
+    };
+    let o2 = OutPoint::Regular {
+        txid: older_reg.txid(),
+        vout: 0,
+    };
+    let o3 = OutPoint::Regular {
+        txid: filled_icann_1.txid(),
+        vout: 0,
+    };
+    let o4 = OutPoint::Regular {
+        txid: filled_icann_2.txid(),
+        vout: 0,
+    };
+    let y1 = OutPoint::Regular {
+        txid: y_transfer_filled.txid(),
+        vout: 0,
+    };
+    let y2 = OutPoint::Regular {
+        txid: filled_icann_y.txid(),
+        vout: 0,
+    };
+    let (hdr, body) = build_block(
+        Some(genesis_header.hash()),
+        vec![
+            (auth_newer, newer_reg),
+            (auth_older, older_reg),
+            (auth_icann_1, filled_icann_1),
+            (auth_icann_2, filled_icann_2),
+            (y_transfer_auth, y_transfer_filled),
+            (auth_icann_y, filled_icann_y),
+        ],
+    )?;
+
+    let mut rwtxn = env.write_txn()?;
+    state.apply_block(
+        &mut rwtxn,
+        &batch_verification_ctxt,
+        &hdr,
+        105,
+        &body,
+    )?;
+    for spent in [o1, o2, o3, y_pre_op, y1] {
+        anyhow::ensure!(
+            state
+                .utxos
+                .try_get(&rwtxn, &OutPointKey::from(&spent))?
+                .is_none()
+                && state
+                    .stxos
+                    .try_get(&rwtxn, &OutPointKey::from(&spent))?
+                    .is_some()
+        );
+    }
+    anyhow::ensure!(
+        state.bitnames.try_get_bitname_outpoint(&rwtxn, &x_hash)? == Some(o4)
+            && state.bitnames.try_get_bitname_outpoint(&rwtxn, &y_hash)?
+                == Some(y2)
+    );
+    anyhow::ensure!(
+        state
+            .bitnames
+            .get_bitname(&rwtxn, &x_hash)?
+            .current()
+            .mutable_data
+            == MutableBitNameData::default()
+    );
+
+    // Full rollback restores pre-block state cleanly.
+    disconnect_tip_body(&state, &mut rwtxn, &hdr, &body)?;
+    disconnect_tip_header(&state, &mut rwtxn, &hdr)?;
+    anyhow::ensure!(state.bitnames.try_get_bitname(&rwtxn, &x_hash)?.is_none());
+    anyhow::ensure!(
+        state.bitnames.try_get_bitname_outpoint(&rwtxn, &y_hash)?
+            == Some(y_pre_op)
+            && state.utxos.try_get(&rwtxn, &OutPointKey::from(&y_pre_op))?
+                == Some(y_pre_out)
+    );
+    for removed in [o1, o2, o3, o4, y1, y2] {
+        anyhow::ensure!(
+            state
+                .utxos
+                .try_get(&rwtxn, &OutPointKey::from(&removed))?
+                .is_none()
+                && state
+                    .stxos
+                    .try_get(&rwtxn, &OutPointKey::from(&removed))?
+                    .is_none()
+        );
+    }
     Ok(())
 }

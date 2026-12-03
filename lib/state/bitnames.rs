@@ -503,7 +503,7 @@ impl Dbs {
         self.bitnames.try_get(rotxn, bitname)
     }
 
-    pub(crate) fn try_get_bitname_outpoint(
+    pub(in crate::state) fn try_get_bitname_outpoint(
         &self,
         rotxn: &RoTxn,
         bitname: &BitName,
