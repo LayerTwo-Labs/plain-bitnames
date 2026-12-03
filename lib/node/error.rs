@@ -4,7 +4,7 @@ use transitive::Transitive;
 
 use crate::{
     archive, mempool, net, state,
-    types::{AmountOverflowError, AmountUnderflowError, proto},
+    types::{AmountOverflowError, proto},
 };
 
 pub mod mainchain_task {
@@ -182,8 +182,6 @@ pub enum Error {
     AddrParse(#[from] std::net::AddrParseError),
     #[error(transparent)]
     AmountOverflow(#[from] AmountOverflowError),
-    #[error(transparent)]
-    AmountUnderflow(#[from] AmountUnderflowError),
     #[error("archive error")]
     Archive(#[from] archive::Error),
     #[error("CUSF mainchain proto error")]

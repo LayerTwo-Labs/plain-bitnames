@@ -200,8 +200,6 @@ pub enum Error {
     BitName(#[from] BitName),
     #[error("bitname {name_hash} already registered")]
     BitNameAlreadyRegistered { name_hash: BitNameId },
-    #[error("ambiguous registrations for bitname {name_hash} in one block")]
-    AmbiguousBitNameRegistration { name_hash: BitNameId },
     #[error("expired BitName reservation {txid}")]
     BitNameReservationExpired { txid: Txid },
     #[error(
@@ -222,6 +220,8 @@ pub enum Error {
     ConnectWithdrawalBundleSubmitted(#[from] ConnectWithdrawalBundleSubmitted),
     #[error(transparent)]
     Db(Box<sneed::Error>),
+    #[error("duplicate name in batch ICANN registration: {plain_name}")]
+    DuplicateBatchIcannName { plain_name: String },
     #[error("failed to fill tx output contents: invalid transaction")]
     FillTxOutputContentsFailed,
     #[error("invalid ICANN name: {plain_name}")]

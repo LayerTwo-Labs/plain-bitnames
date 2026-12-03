@@ -5,7 +5,6 @@ use std::{
     sync::Arc,
 };
 
-use bitcoin::amount::CheckedSum;
 use fallible_iterator::{FallibleIterator, IteratorExt as _};
 use futures::Stream;
 use heed::EnvFlags;
@@ -19,11 +18,11 @@ use crate::{
     net::{DialKnownPeersHandle, Net},
     state::{self, State},
     types::{
-        Address, AmountOverflowError, AmountUnderflowError, Authorized,
-        AuthorizedTransaction, BitName, BitNameData, Block, BlockHash,
-        BmmResult, Body, FilledOutput, FilledTransaction, GetValue, Header,
-        M6id, Network, OutPoint, OutPointKey, SpentOutput, Tip, Transaction,
-        TxIn, Txid, WithdrawalBundle, WithdrawalBundleStatus,
+        Address, AmountOverflowError, Authorized, AuthorizedTransaction,
+        BitName, BitNameData, Block, BlockHash, BmmResult, Body, FilledOutput,
+        FilledTransaction, Header, M6id, Network, OutPoint, OutPointKey,
+        SpentOutput, Tip, Transaction, TxIn, Txid, WithdrawalBundle,
+        WithdrawalBundleStatus,
         authorization::{BatchVerificationContext, rand_core::CryptoRng},
         net::{Peer, PeerAddress, ResolvedPeerAddress},
         proto::{self, mainchain},
@@ -644,8 +643,7 @@ where
         let transactions = self.mempool.take(&rwtxn, number)?;
         let mut fee = bitcoin::Amount::ZERO;
         let mut returned_transactions = vec![];
-        let mut spent_utxos = HashSet::new();
-        let mut registration_names = HashSet::new();
+        let mut in_block = state::InBlockState::default();
         let main_tip_height = {
             let main_tip = self
                 .archive
@@ -656,56 +654,6 @@ where
                 .get_main_height(&rwtxn, main_tip.block_hash())?
         };
         for transaction in transactions {
-            let inputs: HashSet<_> =
-                transaction.transaction.inputs.iter().copied().collect();
-            if !spent_utxos.is_disjoint(&inputs) {
-                // UTXO double spent
-                self.mempool
-                    .delete(&mut rwtxn, transaction.transaction.txid())?;
-                continue;
-            }
-            let claimed_names: Vec<_> = match &transaction.transaction.data {
-                Some(crate::types::TxData::BitNameRegistration {
-                    name_hash,
-                    ..
-                }) => vec![*name_hash],
-                Some(crate::types::TxData::BatchIcann(batch_icann_data)) => {
-                    batch_icann_data.name_hashes().collect()
-                }
-                Some(
-                    crate::types::TxData::BitNameReservation { .. }
-                    | crate::types::TxData::BitNameUpdate(_),
-                )
-                | None => Vec::new(),
-            };
-            if claimed_names
-                .iter()
-                .any(|name| registration_names.contains(name))
-            {
-                // Blocks containing multiple registrations for one name are
-                // ambiguous. Leave the conflicting transaction for a later block.
-                continue;
-            }
-            let mut implicit_outpoints = Vec::new();
-            for name in &claimed_names {
-                if let Some(outpoint) = self
-                    .state
-                    .bitnames()
-                    .try_get_bitname_outpoint(&rwtxn, name)
-                    .map_err(state::Error::from)?
-                {
-                    implicit_outpoints.push(outpoint);
-                }
-            }
-            if implicit_outpoints
-                .iter()
-                .any(|outpoint| spent_utxos.contains(outpoint))
-            {
-                // Conflicts with an earlier transaction in this block that
-                // spends or replaces the incumbent BitName UTXO. Leave for a
-                // later block.
-                continue;
-            }
             if self
                 .state
                 .validate_transaction(
@@ -723,30 +671,17 @@ where
             let filled_transaction = self
                 .state
                 .fill_authorized_transaction(&rwtxn, transaction)?;
-            let value_in: bitcoin::Amount = filled_transaction
-                .transaction
-                .spent_utxos
-                .iter()
-                .map(GetValue::get_value)
-                .checked_sum()
-                .ok_or(AmountOverflowError)?;
-            let value_out: bitcoin::Amount = filled_transaction
-                .transaction
-                .outputs()
-                .iter()
-                .map(GetValue::get_value)
-                .checked_sum()
-                .ok_or(AmountOverflowError)?;
-            fee = fee
-                .checked_add(
-                    value_in
-                        .checked_sub(value_out)
-                        .ok_or(AmountOverflowError)?,
-                )
-                .ok_or(AmountUnderflowError)?;
-            spent_utxos.extend(filled_transaction.transaction.inputs());
-            spent_utxos.extend(implicit_outpoints);
-            registration_names.extend(claimed_names);
+            let Ok(tx_fee) = self.state.validate_and_apply_in_block(
+                &rwtxn,
+                main_tip_height,
+                &filled_transaction.transaction,
+                &mut in_block,
+            ) else {
+                // Conflicts with an earlier transaction selected for this
+                // block; skip without deleting from the mempool.
+                continue;
+            };
+            fee = fee.checked_add(tx_fee).ok_or(AmountOverflowError)?;
             returned_transactions.push(filled_transaction);
         }
         rwtxn.commit().map_err(RwTxnError::from)?;
