@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::{FilledOutput, OutPoint, WithdrawalBundle};
+use crate::{
+    FilledOutput, M6id, OutPoint, WithdrawalBundle, WithdrawalBundleStatus,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BitNameReservationPosition {
@@ -25,4 +27,16 @@ pub enum WithdrawalBundleInfo {
     UnknownConfirmed {
         spend_utxos: BTreeMap<OutPoint, FilledOutput>,
     },
+}
+
+/// A withdrawal bundle this sidechain built
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct KnownWithdrawalBundle {
+    pub m6id: M6id,
+    pub bundle: WithdrawalBundle,
+    /// Sidechain height at which the bundle was created
+    pub height_created: u32,
+    pub status: WithdrawalBundleStatus,
+    /// Sidechain height at which the bundle reached its status
+    pub status_height: u32,
 }
