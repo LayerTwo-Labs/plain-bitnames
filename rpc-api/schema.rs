@@ -9,17 +9,6 @@ use utoipa::{
 
 pub use plain_bitnames_types::schema::*;
 
-/// Utoipa does not support tuples at all, so these are represented as an
-/// arbitrary json value
-#[derive(Default)]
-pub struct ArrayTuple<A, B>(PhantomData<A>, PhantomData<B>);
-
-impl<A, B> PartialSchema for ArrayTuple<A, B> {
-    fn schema() -> RefOr<Schema> {
-        openapi::schema::ToArray::to_array(serde_json::Value::schema()).into()
-    }
-}
-
 pub struct BitcoinTxid;
 
 impl PartialSchema for BitcoinTxid {

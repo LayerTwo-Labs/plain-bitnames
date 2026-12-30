@@ -33,7 +33,7 @@ macro_rules! payload {
         pub struct $ident {
             /// Layout of `body`
             pub version: u8,
-            pub body: [u8; $body_size],
+            pub body: Box<[u8; $body_size]>,
             /// BLAKE3 of the next payload. All zeros means none.
             pub next_hash: Hash,
         }
@@ -42,7 +42,7 @@ macro_rules! payload {
             pub fn to_bytes(&self) -> [u8; $size] {
                 let mut res = [0; $size];
                 res[0] = self.version;
-                res[1..1 + $body_size].copy_from_slice(&self.body);
+                res[1..1 + $body_size].copy_from_slice(self.body.as_slice());
                 res[1 + $body_size..].copy_from_slice(&self.next_hash);
                 res
             }
@@ -56,7 +56,9 @@ macro_rules! payload {
                 })?;
                 Ok(Self {
                     version: bytes[0],
-                    body: bytes[1..1 + $body_size].try_into().unwrap(),
+                    body: Box::new(
+                        bytes[1..1 + $body_size].try_into().unwrap(),
+                    ),
                     next_hash: bytes[1 + $body_size..].try_into().unwrap(),
                 })
             }
@@ -76,7 +78,7 @@ macro_rules! payload {
                     .copy_from_slice(body);
                 Ok(Self {
                     version,
-                    body: padded,
+                    body: Box::new(padded),
                     next_hash,
                 })
             }
@@ -233,7 +235,7 @@ impl PayloadFields {
         };
         match payload.version {
             0 => {
-                let text = String::from_utf8_lossy(&payload.body);
+                let text = String::from_utf8_lossy(payload.body.as_slice());
                 let text = text.trim_end_matches('\0');
                 if !text.is_empty() {
                     res.greeting = Some(text.to_owned());

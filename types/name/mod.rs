@@ -4,6 +4,7 @@ mod onion;
 mod op;
 mod payload;
 mod plain;
+mod reference;
 mod row;
 mod side;
 pub mod start;
@@ -19,6 +20,9 @@ pub use payload::{
 };
 pub use plain::{
     PlainName, PlainNameError, check_plain_name, is_icann_name, name_hash,
+};
+pub use reference::{
+    Destination, FriendRef, NameRef, OwnerRef, ParseNameRefError,
 };
 pub use row::{
     Error as RowError, Friend, GroupKind, N_SLOTS, NameRow, NameRowInfo,

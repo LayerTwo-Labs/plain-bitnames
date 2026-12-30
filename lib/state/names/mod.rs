@@ -24,6 +24,7 @@ mod due;
 mod error;
 mod index;
 mod ops;
+mod plan;
 mod store;
 
 use approvals::Approvals;

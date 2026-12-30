@@ -253,7 +253,58 @@ impl Chain {
         Ok(())
     }
 
+    /// If a transaction is valid, it must also be valid with the approvals that
+    /// a wallet would choose
+    fn check_plan(&self, tx: &Transaction) {
+        let is_valid = |tx: &Transaction| {
+            let signed = self.sign(tx);
+            let rotxn = self.env.read_txn().unwrap();
+            self.state
+                .validate_transaction(
+                    &rotxn,
+                    &self.ctxt,
+                    self.main_height,
+                    &signed,
+                )
+                .map(|_| ())
+        };
+        if is_valid(tx).is_err() {
+            return;
+        }
+        let mut planned = tx.clone();
+        {
+            let rotxn = self.env.read_txn().unwrap();
+            let session = self.state.names.view(&rotxn);
+            let filled = self.state.fill_transaction(&rotxn, tx).unwrap();
+            let own =
+                (1..=session.last_id().unwrap().to_u32()).map(id).collect();
+            let skip_wait: Vec<_> = filled
+                .spent_utxos
+                .iter()
+                .filter_map(|output| output.owner.name())
+                .filter(|(_, version)| *version == CoinVersion::Savings)
+                .map(|(id, _)| id)
+                .filter(|_| tx.data.is_none() && tx.approvals.len() > 1)
+                .take(1)
+                .collect();
+            session
+                .plan_approvals(
+                    &mut planned,
+                    &filled.spent_utxos,
+                    &own,
+                    &skip_wait,
+                    self.main_height,
+                )
+                .unwrap();
+        }
+        is_valid(&planned).unwrap();
+        assert!(planned.approvals.len() <= tx.approvals.len());
+    }
+
     fn try_block(&mut self, txs: Vec<Transaction>) -> Result<(), Error> {
+        for tx in &txs {
+            self.check_plan(tx);
+        }
         let txs = txs.iter().map(|tx| self.sign(tx)).collect();
         self.try_authorized_block(txs)
     }

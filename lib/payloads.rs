@@ -234,23 +234,23 @@ impl PayloadStore {
         }
         self.level
             .put(rwtxn, &(), &level)
-            .map_err(|err| Error::from(err).into())?;
+            .map_err(Error::from)?;
         self.missing
             .clear(rwtxn)
-            .map_err(|err| Error::from(err).into())?;
+            .map_err(Error::from)?;
         if level < NodeLevel::SecondPayloads {
             self.table_3
                 .clear(rwtxn)
-                .map_err(|err| Error::from(err).into())?;
+                .map_err(Error::from)?;
         }
         if level < NodeLevel::Names {
             self.table_2
                 .clear(rwtxn)
-                .map_err(|err| Error::from(err).into())?;
+                .map_err(Error::from)?;
             return Ok(());
         }
         let mut starting_names = start::starting_names(network)
-            .map_err(|err| Error::from(err).into())?
+            .map_err(Error::from)?
             .plain_names
             .lines();
         let mut start = BitNameSeqId::FIRST;

@@ -1346,15 +1346,16 @@ pub mod mainchain {
             Ok(txid)
         }
 
+        /// `address` is in the format of `CoinOwner::as_base58`
         pub async fn create_deposit_tx(
             &mut self,
-            address: crate::types::Address,
+            address: String,
             value_sats: u64,
             fee_sats: u64,
         ) -> Result<Txid, super::Error> {
             let request = generated::CreateDepositTransactionRequest {
                 sidechain_id: Some(THIS_SIDECHAIN as u32),
-                address: Some(address.to_string()),
+                address: Some(address),
                 value_sats: Some(value_sats),
                 fee_sats: Some(fee_sats),
             };

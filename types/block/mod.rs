@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 pub mod body;
-pub use body::Body;
+pub use body::{Body, Witness};
 pub mod coinbase;
 pub use coinbase::Coinbase;
 pub mod header;

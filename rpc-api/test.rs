@@ -277,7 +277,7 @@ impl ComponentRefs for openapi::OpenApi {
 
 // Check for errors within a schema.
 // This is a WIP and may not cover all possible errors.
-fn check_schema<T>() -> anyhow::Result<()>
+fn check_schema<T>(doc: &str) -> anyhow::Result<()>
 where
     T: utoipa::OpenApi,
 {
@@ -291,30 +291,34 @@ where
         BTreeSet::<&str>::from_iter(schema.components.iter().flat_map(
             |components| components.schemas.keys().map(|s| s.as_str()),
         ));
+    let mut errors = Vec::new();
     // TODO: check that there are no ref cycles here
     for ref_loc in &component_ref_locations {
         let Some(loc) = ref_loc.strip_prefix("#/components/schemas/") else {
             anyhow::bail!("Unexpected prefix in ref location: `{ref_loc}`");
         };
         if !component_schemas.contains(loc) {
-            anyhow::bail!("Missing schema referenced as `{ref_loc}`")
+            errors.push(format!("Missing schema `{loc}`"));
         }
     }
     // Check for redundant components
     for component in component_schemas {
         let component_ref = format!("#/components/schemas/{component}");
         if !component_ref_locations.contains(component_ref.as_str()) {
-            anyhow::bail!("No references to {component_ref}")
+            errors.push(format!("No references to `{component}`"));
         }
     }
+    anyhow::ensure!(errors.is_empty(), "{doc}: {}", errors.join(", "));
     Ok(())
 }
 
 #[test]
 fn check_schemas() -> anyhow::Result<()> {
-    let () = check_schema::<crate::node::PrivateRpcDoc>()?;
-    let () = check_schema::<crate::node::get_block::RpcDoc>()?;
-    let () = check_schema::<crate::node::RpcDoc>()?;
-    let () = check_schema::<crate::wallet::RpcDoc>()?;
+    let () = check_schema::<crate::node::PrivateRpcDoc>("node::PrivateRpcDoc")?;
+    let () = check_schema::<crate::node::get_block::RpcDoc>(
+        "node::get_block::RpcDoc",
+    )?;
+    let () = check_schema::<crate::node::RpcDoc>("node::RpcDoc")?;
+    let () = check_schema::<crate::wallet::RpcDoc>("wallet::RpcDoc")?;
     Ok(())
 }

@@ -131,6 +131,14 @@ pub enum Error {
     PubkeyDoesNotExist(#[from] PubkeyDoesNotExist),
     #[error("seed has already been set")]
     SeedAlreadyExists,
+    #[error("failed to read BitNames")]
+    State(#[source] Box<crate::state::Error>),
+}
+
+impl From<crate::state::Error> for Error {
+    fn from(err: crate::state::Error) -> Self {
+        Self::State(Box::new(err))
+    }
 }
 
 impl From<GetSecret> for Error {

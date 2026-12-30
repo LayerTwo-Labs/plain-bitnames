@@ -308,6 +308,12 @@ impl TryFrom<u32> for UnitsNeeded {
     }
 }
 
+impl std::fmt::Display for UnitsNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.units().fmt(f)
+    }
+}
+
 impl std::str::FromStr for UnitsNeeded {
     type Err = String;
 

@@ -41,6 +41,7 @@ use crate::{
     types::{
         BitNameSeqId, BmmResult, Body, Header, Tip,
         authorization::BatchVerificationContext,
+        name::{NameOp, PlainName, name_hash},
         net::{PeerAddress, ResolvedPeerAddress},
         nonempty::NonEmpty,
         proto::mainchain::{self, Event as MainchainBlockEvent},
@@ -173,6 +174,24 @@ fn connect_tip_(
     recheck_name_ops(rwtxn, mempool, state, prev_main_height)?;
     let changed = changed_names(rwtxn, state)?;
     refresh_payloads(rwtxn, payloads, state, changed, prev_main_height)?;
+    // The only names that appear as plaintext in blocks
+    for transaction in &body.transactions {
+        if let Some(NameOp::AssignIcann { plain_name, .. }) =
+            transaction.name_op()
+            && let Some(row) = state
+                .names()
+                .view(rwtxn)
+                .row_by_name(&name_hash(plain_name))?
+        {
+            let data = NameData {
+                id: row.id,
+                name: PlainName::new(plain_name).ok(),
+                first: None,
+                second: None,
+            };
+            payloads.add(rwtxn, &row, None, &data, prev_main_height)?;
+        }
+    }
     payloads.prune_cache(rwtxn, prev_main_height)?;
     Ok(())
 }
@@ -311,6 +330,7 @@ pub(in crate::node) fn disconnect_tip_(
 /// A result of `Ok(true)` indicates a successful re-org.
 /// A result of `Ok(false)` indicates that no re-org was attempted.
 // a state error means a peer sent an invalid block; it must not be fatal
+#[allow(clippy::too_many_arguments)]
 fn reorg_to_tip<ThreadLocalStorage>(
     env: &sneed::Env<ThreadLocalStorage>,
     archive: &Archive,

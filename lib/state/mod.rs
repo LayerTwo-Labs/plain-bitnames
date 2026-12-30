@@ -354,7 +354,7 @@ impl State {
         Ok(Some((bundle_info, bundle_status.latest().value)))
     }
 
-    fn fill_transaction(
+    pub fn fill_transaction(
         &self,
         rotxn: &RoTxn,
         transaction: &Transaction,

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
+    sync::Arc,
 };
 
 use bip32ish::U31;
@@ -12,11 +13,11 @@ use heed::{
     byteorder::BigEndian,
     types::{Bytes, SerdeBincode, Str, U8, U32},
 };
+use parking_lot::RwLock;
 use rayon::prelude::ParallelSliceMut;
 use serde::{Deserialize, Serialize};
 use sneed::{DbError, Env, UnitKey};
 use tokio_stream::{StreamMap, wrappers::WatchStream};
-use utoipa::ToSchema;
 
 use crate::{
     types::{
@@ -48,34 +49,14 @@ use crate::{
 pub mod bip32;
 pub mod error;
 pub use error::Error;
+mod names;
+pub use crate::types::wallet::NameRole;
 
 /// Marker type for Wallet Env
 pub struct WalletEnv;
 
 type DatabaseUnique<KC, DC> = sneed::DatabaseUnique<KC, DC, WalletEnv>;
 type RoTxn<'a> = sneed::RoTxn<'a, heed::AnyTls, WalletEnv>;
-
-/// What a wallet has to do with a BitName
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Deserialize,
-    Eq,
-    Ord,
-    PartialEq,
-    PartialOrd,
-    Serialize,
-    ToSchema,
-)]
-pub enum NameRole {
-    /// This wallet has the live key
-    Owner,
-    /// This wallet has the live key of a member
-    Member,
-    /// This wallet has the live key of the vault or a friend
-    VaultOrFriend,
-}
 
 /// Up to where a wallet has looked for its BitNames
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -122,6 +103,8 @@ pub struct Wallet {
     seed: DatabaseUnique<U8, Bytes>,
     stxos: DatabaseUnique<OutPointKey, SerdeBincode<SpentOutput>>,
     utxos: DatabaseUnique<OutPointKey, SerdeBincode<FilledOutput>>,
+    /// Coins that a transaction in the mempool already spends
+    in_mempool: Arc<RwLock<HashSet<OutPoint>>>,
     _version: DatabaseUnique<UnitKey, SerdeBincode<Version>>,
 }
 
@@ -250,6 +233,7 @@ impl Wallet {
             seed: seed_db,
             stxos,
             utxos,
+            in_mempool: Arc::default(),
             _version: version,
         })
     }
@@ -425,13 +409,14 @@ impl Wallet {
         &self,
         lookahead: u32,
     ) -> Result<HashMap<[u8; 32], u32>, Error> {
+        let has_seed = self.has_seed()?;
         let rotxn = self.env.read_txn()?;
         let mut res: HashMap<[u8; 32], u32> = self
             .index_to_pubkey
             .iter(&rotxn)?
             .map(|(index, key)| Ok((key.compress().0.to_bytes(), index)))
             .collect()?;
-        if !self.has_seed()? {
+        if !has_seed {
             return Ok(res);
         }
         let next = self
@@ -458,6 +443,16 @@ impl Wallet {
             }
             self.get_new_xpubkey()?;
         }
+    }
+
+    /// Keep coins that a transaction in the mempool already spends out of new
+    /// transactions
+    pub fn set_spent_in_mempool(&self, outpoints: HashSet<OutPoint>) {
+        *self.in_mempool.write() = outpoints;
+    }
+
+    pub fn is_spent_in_mempool(&self, outpoint: &OutPoint) -> bool {
+        self.in_mempool.read().contains(outpoint)
     }
 
     /// Whether this wallet has the secret key for `key`
@@ -602,8 +597,30 @@ impl Wallet {
         main_height: u32,
         fee: bitcoin::Amount,
     ) -> Result<Transaction, Error> {
-        let (total, coins) =
-            self.select_coins(spend_height, main_height, fee)?;
+        self.create_regular_transaction_without(
+            spend_height,
+            main_height,
+            fee,
+            &HashSet::new(),
+        )
+    }
+
+    /// Create a transaction with a fee only, which doesn't spend the `excluded`
+    /// coins
+    pub fn create_regular_transaction_without(
+        &self,
+        spend_height: u32,
+        main_height: u32,
+        fee: bitcoin::Amount,
+        excluded: &HashSet<OutPoint>,
+    ) -> Result<Transaction, Error> {
+        // An operation on a BitName must spend at least one coin
+        let (total, coins) = self.select_coins_without(
+            spend_height,
+            main_height,
+            fee.max(Amount::from_sat(1)),
+            excluded,
+        )?;
         let change = total - fee;
         let inputs = coins.into_keys().collect::<Vec<_>>();
         let outputs = vec![Output::new(
@@ -816,6 +833,9 @@ impl Wallet {
             else {
                 continue;
             };
+            if self.in_mempool.read().contains(&outpoint) {
+                continue;
+            }
             let rotxn = self.env.read_txn()?;
             let Some(reservation_heights) = self
                 .bitname_reservation_heights
@@ -881,6 +901,21 @@ impl Wallet {
         main_height: u32,
         value: bitcoin::Amount,
     ) -> Result<(bitcoin::Amount, HashMap<OutPoint, FilledOutput>), Error> {
+        self.select_coins_without(
+            spend_height,
+            main_height,
+            value,
+            &HashSet::new(),
+        )
+    }
+
+    fn select_coins_without(
+        &self,
+        spend_height: u32,
+        main_height: u32,
+        value: bitcoin::Amount,
+        excluded: &HashSet<OutPoint>,
+    ) -> Result<(bitcoin::Amount, HashMap<OutPoint, FilledOutput>), Error> {
         let names = self.names()?;
         let rotxn = self.env.read_txn()?;
         let mut utxos: Vec<_> = self.utxos.iter(&rotxn)?.collect()?;
@@ -922,6 +957,11 @@ impl Wallet {
             }
             if total >= value {
                 break;
+            }
+            if excluded.contains(&outpoint)
+                || self.in_mempool.read().contains(&outpoint)
+            {
+                continue;
             }
             total = total
                 .checked_add(output.get_value())
@@ -1243,6 +1283,7 @@ impl Watchable<()> for Wallet {
             pubkey_to_index,
             stxos,
             utxos,
+            in_mempool: _,
             _version: _,
         } = self;
         let watchables = [

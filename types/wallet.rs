@@ -27,3 +27,25 @@ pub struct Balance {
     #[schema(value_type = u64)]
     pub available: Amount,
 }
+
+/// What a wallet has to do with a BitName
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    Serialize,
+    ToSchema,
+)]
+pub enum NameRole {
+    /// This wallet has the live key
+    Owner,
+    /// This wallet has the live key of a member
+    Member,
+    /// This wallet has the live key of the vault or a friend
+    VaultOrFriend,
+}

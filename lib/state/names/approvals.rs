@@ -24,7 +24,7 @@ pub(super) struct Approvals {
 /// Whether a name with this row and side record can sign for `target`.
 /// Every name can sign for itself. For others, it can't while it is frozen,
 /// Compromised or Disputed, but `target` can't cause that itself.
-fn can_sign_for(
+pub(super) fn can_sign_for(
     row: &NameRow,
     side: &NameSide,
     target: BitNameSeqId,
@@ -42,7 +42,7 @@ fn can_sign_for(
 }
 
 /// Where to look for a deepest vault next
-enum NextVault {
+pub(super) enum NextVault {
     Above(BitNameSeqId),
     /// A single key without a vault
     Deepest,
@@ -56,7 +56,7 @@ enum NextVault {
     NotAllowed,
 }
 
-fn next_vault(
+pub(super) fn next_vault(
     session: &Session<'_>,
     id: BitNameSeqId,
     now: u32,

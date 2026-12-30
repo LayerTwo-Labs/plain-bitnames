@@ -3,6 +3,7 @@
 /// Exported for convenience
 pub use typewit;
 
+pub mod names;
 mod schema;
 
 pub mod open_api {
@@ -22,29 +23,42 @@ pub mod open_api {
 }
 
 pub mod node {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
 
     use jsonrpsee::{core::RpcResult, proc_macros::rpc};
     use l2l_openapi::open_api;
     use plain_bitnames_types::{
-        Address, Authorization, Authorized, BatchIcannRegistrationData,
-        BitNameData, BitNameDataUpdates, BitNameSeqId, BitcoinOutputContent,
-        Block, BlockHash, Body, FilledOutput, FilledOutputContent, Header,
-        InPoint, M6id, MerkleRoot, MutableBitNameData, OutPoint, Output,
-        OutputContent, PointedOutput, SpentOutput, Transaction,
-        TransactionData, TxIn, Txid, WithdrawalBundle, WithdrawalBundleStatus,
-        WithdrawalOutputContent,
+        Address, Authorization, Authorized, BitName, BitNameSeqId,
+        BitcoinOutputContent, Block, BlockHash, Body, CoinOwner, CoinVersion,
+        FilledOutput, FilledOutputContent, Header, InPoint, M6id, MerkleRoot,
+        OutPoint, Output, OutputContent, PointedOutput, PublicKey, SpentOutput,
+        Transaction, TransactionData, TxIn, Txid, WithdrawalBundle,
+        WithdrawalBundleStatus, WithdrawalOutputContent,
         authorization::Signature,
-        hashes::BitName,
+        block::Witness,
+        name::{
+            Change, Contest, Contribution, Destination, Friend, FriendChange,
+            FriendMessage, GroupKind, Mark, NameInfo, NameOp, NameRef,
+            NameRowInfo, NameSetup, NameSide, NameState, Owner, PayloadFields,
+            PendingChange, PendingKind, RecentChange, RecentChangeKind,
+            Recovery, RecoveryWithdrawal, RevealedName, Status, StoredState,
+            UnitChange, UnitsNeeded, WaitingWithdrawal,
+        },
         net::{Peer, PeerAddress, PeerConnectionStatus},
-        state::WithdrawalBundleInfo,
+        state::{BitNameReservationPosition, WithdrawalBundleInfo},
         transaction::Outputs,
     };
     use serde::{Deserialize, Serialize};
     use typewit::const_marker::Bool;
     use utoipa::ToSchema;
 
-    use crate::{open_api, schema};
+    use crate::{
+        names::{
+            BitNameDetails, ListBitNames, NameLabel, ResolvedDestination,
+            WaitingCoin,
+        },
+        open_api, schema,
+    };
 
     #[open_api]
     #[rpc(client, server, server_bounds(Self: open_api::RpcServer))]
@@ -70,6 +84,12 @@ pub mod node {
         #[method(name = "remove_from_mempool")]
         async fn remove_from_mempool(&self, txid: Txid) -> RpcResult<()>;
 
+        /// Choose which tables to keep: 1 for only what is needed to check
+        /// blocks, 2 to add plaintext names and payloads, 3 to add second
+        /// payloads
+        #[method(name = "set_node_level")]
+        async fn set_node_level(&self, level: u8) -> RpcResult<()>;
+
         /// Stop the node
         #[method(name = "stop")]
         async fn stop(&self);
@@ -85,7 +105,7 @@ pub mod node {
 
     pub mod get_block {
         use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-        use plain_bitnames_types::{Authorization, Coinbase, Header};
+        use plain_bitnames_types::{Coinbase, Header, block::Witness};
         use serde::{Deserialize, Serialize, de::DeserializeOwned};
         use utoipa::ToSchema;
 
@@ -95,7 +115,8 @@ pub mod node {
         pub struct BodyVerbose {
             pub coinbase: Coinbase,
             pub transactions: Vec<TransactionVerbose>,
-            pub authorizations: Vec<Authorization>,
+            /// Signatures of each transaction
+            pub witnesses: Vec<Witness>,
         }
 
         #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
@@ -161,13 +182,18 @@ pub mod node {
             };
             use l2l_openapi::open_api;
             use plain_bitnames_types::{
-                Address, Authorization, BatchIcannRegistrationData, BitName,
-                BitNameDataUpdates, BitcoinOutputContent, Block, BlockHash,
-                Body, Coinbase, CoinbaseTxid, Header, M6id, MerkleRoot,
-                MutableBitNameData, OutPoint, Output, OutputContent,
-                Transaction, TransactionData, Txid, WithdrawalOutputContent,
-                authorization::Signature, bitname_data::XPublicKey,
-                keys::PublicKey, transaction::Outputs,
+                Address, Authorization, BitName, BitNameSeqId,
+                BitcoinOutputContent, Block, BlockHash, Body, CoinOwner,
+                CoinVersion, Coinbase, CoinbaseTxid, Header, M6id, MerkleRoot,
+                OutPoint, Output, OutputContent, PublicKey, Transaction,
+                TransactionData, Txid, WithdrawalOutputContent,
+                authorization::Signature,
+                block::Witness,
+                name::{
+                    Friend, FriendChange, GroupKind, NameOp, NameSetup, Owner,
+                    PendingKind, RevealedName, UnitsNeeded,
+                },
+                transaction::Outputs,
             };
             use serde::Serialize;
             use typewit::const_marker::Bool;
@@ -202,13 +228,13 @@ pub mod node {
             /// This trait exists only as a bound, and should not be implemented
             /// manually
             #[open_api(ref_schemas[
-                Address, Authorization, BatchIcannRegistrationData,
-                BitcoinOutputContent, BitName, BitNameDataUpdates, Block,
+                Address, Authorization, CoinOwner, CoinVersion, Friend, FriendChange, GroupKind, NameOp, NameSetup, Owner, PendingKind, PublicKey, RevealedName, UnitsNeeded, Witness, BitNameSeqId, BitName,
+                BitcoinOutputContent, Block,
                 BlockHash, BlockVerbose, Body, BodyVerbose, Coinbase,
-                CoinbaseTxid, Header, M6id, MerkleRoot, MutableBitNameData,
-                OutPoint, Output, OutputContent, Outputs, PublicKey, Signature,
+                CoinbaseTxid, Header, M6id, MerkleRoot,
+                OutPoint, Output, OutputContent, Outputs, Signature,
                 Transaction, TransactionData, TransactionVerbose, Txid,
-                WithdrawalOutputContent, XPublicKey, schema::BitcoinAddr,
+                WithdrawalOutputContent, schema::BitcoinAddr,
                 schema::BitcoinBlockHash, schema::BitcoinOutPoint,
             ])]
             #[rpc(server, server_bounds(Self: private::Sealed))]
@@ -281,15 +307,21 @@ pub mod node {
     #[open_api(
         merge_apis[get_block::RpcDoc],
         ref_schemas[
-            Address, Authorization, BatchIcannRegistrationData,
-            BitcoinOutputContent, BitName, BitNameDataUpdates, BitNameSeqId,
-            BlockHash, Body, FilledOutput,
-            FilledOutputContent, Header, InPoint, M6id, MerkleRoot,
-            MutableBitNameData, OutPoint, Output, OutputContent, Outputs,
-            PeerConnectionStatus, Signature, SpentOutput, Transaction,
-            TransactionData, Txid, TxIn, WithdrawalBundle,
+            Address, Authorization, BitName, BitNameReservationPosition,
+            BitNameSeqId, BitcoinOutputContent, BlockHash, Body, Change,
+            CoinOwner, CoinVersion, Contest, Contribution, FilledOutput,
+            FilledOutputContent, Friend, FriendChange, FriendMessage,
+            GroupKind, Header, InPoint, M6id, Mark, MerkleRoot,
+            NameInfo, NameOp, NameRef, NameRowInfo, NameSetup, NameSide,
+            NameState, OutPoint, Output, OutputContent, Outputs, Owner,
+            PayloadFields, PeerConnectionStatus, PendingChange,
+            PendingKind, PublicKey, RecentChange, RecentChangeKind,
+            Recovery, RecoveryWithdrawal, RevealedName, Signature,
+            SpentOutput, Status, StoredState, Transaction,
+            TransactionData, TxIn, Txid, UnitChange, UnitsNeeded,
+            WaitingCoin, WaitingWithdrawal, WithdrawalBundle,
             WithdrawalBundleInfo, WithdrawalBundleStatus,
-            WithdrawalOutputContent, schema::BitcoinAddr,
+            WithdrawalOutputContent, Witness, schema::BitcoinAddr,
             schema::BitcoinBlockHash, schema::BitcoinOutPoint,
             schema::BitcoinTransaction, schema::SocketAddr,
         ]
@@ -307,19 +339,36 @@ pub mod node {
         ),
     )]
     pub trait Rpc {
-        /// Retrieve data for a single BitName
-        #[method(name = "bitname_data")]
-        async fn bitname_data(
-            &self,
-            bitname_id: BitName,
-        ) -> RpcResult<BitNameData>;
+        /// Look up a BitName by its ID or plaintext name
+        #[method(name = "bitname")]
+        async fn bitname(&self, name: NameRef) -> RpcResult<BitNameDetails>;
 
-        /// List all BitNames
+        /// Look up the ID of a BitName. `null` if nobody has the name.
         #[open_api_method(output_schema(
-            PartialSchema = "schema::ArrayTuple<BitName, BitNameData>"
+            PartialSchema = "schema::Optional<BitNameSeqId>"
         ))]
+        #[method(name = "bitname_id")]
+        async fn bitname_id(
+            &self,
+            name: NameRef,
+        ) -> RpcResult<Option<BitNameSeqId>>;
+
+        /// List BitNames in the order of their IDs. Returns 100 names unless
+        /// `limit` is set, and at most 1000.
+        #[open_api_method(output_schema(ToSchema = "Vec<BitNameDetails>"))]
         #[method(name = "bitnames")]
-        async fn bitnames(&self) -> RpcResult<Vec<(BitName, BitNameData)>>;
+        async fn bitnames(
+            &self,
+            page: Option<ListBitNames>,
+        ) -> RpcResult<Vec<BitNameDetails>>;
+
+        /// List BitNames that have a BitName as their vault, a friend or a
+        /// member
+        #[method(name = "bitnames_listing")]
+        async fn bitnames_listing(
+            &self,
+            name: NameRef,
+        ) -> RpcResult<Vec<NameLabel>>;
 
         /// Connect a block template for which a BMM request was included in the
         /// specified mainchain block. Returns `true` if it was accepted as the new
@@ -374,11 +423,12 @@ pub mod node {
             &self,
         ) -> RpcResult<Option<BlockHash>>;
 
-        /// Get all paymail
-        #[method(name = "get_paymail")]
-        async fn get_paymail(
+        /// Get coins held by a BitName
+        #[method(name = "get_bitname_utxos")]
+        async fn get_bitname_utxos(
             &self,
-        ) -> RpcResult<HashMap<OutPoint, FilledOutput>>;
+            name: NameRef,
+        ) -> RpcResult<Vec<PointedOutput<FilledOutput>>>;
 
         /// Get stxos for addresses
         #[method(name = "get_stxos")]
@@ -447,6 +497,18 @@ pub mod node {
             &self,
         ) -> RpcResult<Vec<PointedOutput<FilledOutput>>>;
 
+        /// Which tables this node keeps. See `set_node_level`.
+        #[method(name = "node_level")]
+        async fn node_level(&self) -> RpcResult<u8>;
+
+        /// Look up who a payment would go to
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "resolve_destination")]
+        async fn resolve_destination(
+            &self,
+            dest: Destination,
+        ) -> RpcResult<ResolvedDestination>;
+
         /// Get pending withdrawal bundle
         #[open_api_method(output_schema(ToSchema))]
         #[method(name = "pending_withdrawal_bundle")]
@@ -471,23 +533,36 @@ pub mod wallet {
     use jsonrpsee::{core::RpcResult, proc_macros::rpc};
     use l2l_openapi::open_api;
     use plain_bitnames_types::{
-        Address, Authorization, Authorized, BatchIcannRegistrationData,
-        BitNameDataUpdates, BitcoinOutputContent, Block, BlockHash, Body,
-        Coinbase, CoinbaseTxid, FilledOutput, FilledOutputContent, Header,
-        M6id, MerkleRoot, MutableBitNameData, OutPoint, Output, OutputContent,
-        PointedOutput, Transaction, TransactionData, Txid,
-        WithdrawalOutputContent,
+        Address, Authorization, BitName, BitNameSeqId, BitcoinOutputContent,
+        Block, BlockHash, Body, CoinOwner, CoinVersion, Coinbase, CoinbaseTxid,
+        FilledOutput, FilledOutputContent, Header, M6id, MerkleRoot, OutPoint,
+        Output, OutputContent, PointedOutput, PublicKey, Transaction,
+        TransactionData, Txid, WithdrawalOutputContent, XPublicKey,
         authorization::{Dst, Signature},
-        bitname_data::XPublicKey,
-        hashes::BitName,
-        keys::PublicKey,
-        transaction::Outputs,
-        wallet::{Balance, TransferDests},
+        block::Witness,
+        name::{
+            Change, Contest, Contribution, Destination, Friend, FriendChange,
+            FriendMessage, GroupKind, Mark, NameInfo, NameOp, NameRef,
+            NameRowInfo, NameSetup, NameSide, NameState, Owner, PayloadFields,
+            PendingChange, PendingKind, RecentChange, RecentChangeKind,
+            Recovery, RecoveryWithdrawal, RevealedName, Status, StoredState,
+            UnitChange, UnitsNeeded, WaitingWithdrawal,
+        },
+        state::BitNameReservationPosition,
+        transaction::{NameSignature, Outputs, PartialTransaction},
+        wallet::{Balance, NameRole, TransferDests},
     };
     use serde::{Deserialize, Serialize};
     use utoipa::ToSchema;
 
-    use crate::{open_api, schema};
+    use crate::{
+        names::{
+            BitNameDetails, Control, MyBitName, NameAlert, NameLabel,
+            PaymailMessage, Payment, SendResult, TransactionReview,
+            WaitingCoin,
+        },
+        open_api, schema,
+    };
 
     #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
     pub struct GetBlockTemplateResponse {
@@ -501,14 +576,24 @@ pub mod wallet {
     }
 
     #[open_api(ref_schemas[
-        Address, Authorization, BatchIcannRegistrationData,
-        BitcoinOutputContent, BitName, BitNameDataUpdates, Block, BlockHash,
-        Body, Coinbase, CoinbaseTxid, FilledOutput, FilledOutputContent,
-        Header, M6id, MerkleRoot, MutableBitNameData, OutPoint, Output,
-        OutputContent, Outputs, PublicKey, Signature, Transaction,
-        TransactionData, Txid, WithdrawalOutputContent, XPublicKey,
-        schema::BitcoinAddr, schema::BitcoinBlockHash, schema::BitcoinOutPoint,
-    ])]
+            Address, Authorization, BitName, BitNameDetails,
+            BitNameReservationPosition, BitNameSeqId,
+            BitcoinOutputContent, Block, BlockHash, Body, Change,
+            CoinOwner, CoinVersion, Coinbase, CoinbaseTxid, Contest,
+            Contribution, Destination, FilledOutput,
+            FilledOutputContent, Friend, FriendChange, FriendMessage,
+            GroupKind, Header, M6id, Mark, MerkleRoot, NameInfo,
+            NameLabel, NameOp, NameRole, NameRowInfo, NameSetup,
+            NameSide, NameSignature, NameState, OutPoint, Output,
+            OutputContent, Outputs, Owner, PartialTransaction,
+            PayloadFields, PendingChange, PendingKind, PublicKey,
+            RecentChange, RecentChangeKind, Recovery,
+            RecoveryWithdrawal, RevealedName, Signature, Status,
+            StoredState, Transaction, TransactionData, Txid, UnitChange,
+            UnitsNeeded, WaitingCoin, WaitingWithdrawal,
+            WithdrawalOutputContent, Witness, schema::BitcoinAddr,
+            schema::BitcoinBlockHash, schema::BitcoinOutPoint,
+        ])]
     #[rpc(client, server, server_bounds(Self: open_api::RpcServer))]
     pub trait Rpc {
         /// Get balance in sats
@@ -516,23 +601,80 @@ pub mod wallet {
         #[method(name = "balance")]
         async fn balance(&self) -> RpcResult<Balance>;
 
-        /// Deposit to address
+        /// Do something to a BitName. This works out who has to sign, and
+        /// sends the transaction if this wallet has every key. Registrations, purchases and
+        /// withdrawals from savings have their own methods.
+        #[method(name = "bitname_op")]
+        async fn bitname_op(
+            &self,
+            op: NameOp,
+            fee_sats: u64,
+        ) -> RpcResult<SendResult>;
+
+        /// Things about this wallet's BitNames, and those of its friends, that
+        /// need attention
+        #[open_api_method(output_schema(ToSchema = "Vec<NameAlert>"))]
+        #[method(name = "bitname_alerts")]
+        async fn bitname_alerts(&self) -> RpcResult<Vec<NameAlert>>;
+
+        /// Offer to buy an Unlocked BitName. The seller completes the sale with
+        /// `sign_partial_transaction`. Coins held by the BitName change hands
+        /// with it.
+        #[method(name = "buy_bitname")]
+        async fn buy_bitname(
+            &self,
+            name: NameRef,
+            price_sats: u64,
+            pay_to: Destination,
+            control: Option<Control>,
+            fee_sats: u64,
+        ) -> RpcResult<SendResult>;
+
+        /// Return coins that wait to be withdrawn to a BitName's savings
+        #[method(name = "cancel_savings_withdrawal")]
+        async fn cancel_savings_withdrawal(
+            &self,
+            name: NameRef,
+            fee_sats: u64,
+        ) -> RpcResult<SendResult>;
+
+        /// Announce a new name for a BitName, which takes effect after a wait.
+        /// The new name must be reserved first.
+        #[method(name = "change_bitname_name")]
+        async fn change_bitname_name(
+            &self,
+            name: NameRef,
+            new_plain_name: String,
+            fee_sats: u64,
+        ) -> RpcResult<SendResult>;
+
+        /// Complete a withdrawal from savings after its wait. Anyone can do
+        /// this.
+        #[method(name = "complete_savings_withdrawal")]
+        async fn complete_savings_withdrawal(
+            &self,
+            outpoint: OutPoint,
+            fee_sats: u64,
+        ) -> RpcResult<SendResult>;
+
+        /// Deposit to an address or BitName
         #[open_api_method(output_schema(
             PartialSchema = "schema::BitcoinTxid"
         ))]
         #[method(name = "create_deposit")]
         async fn create_deposit(
             &self,
-            address: Address,
+            address: Destination,
             value_sats: u64,
             fee_sats: u64,
         ) -> RpcResult<bitcoin::Txid>;
 
-        /// Create a tx that transfers funds to the specified address
+        /// Create a tx that transfers funds to an address, a BitName, or the
+        /// savings of a BitName
         #[method(name = "create_transfer")]
         async fn create_transfer(
             &self,
-            dest: Address,
+            dest: Destination,
             value_sats: u64,
             fee_sats: u64,
             memo: Option<String>,
@@ -587,7 +729,7 @@ pub mod wallet {
         #[method(name = "format_deposit_address")]
         async fn format_deposit_address(
             &self,
-            address: Address,
+            address: Destination,
         ) -> RpcResult<String>;
 
         /// Generate a mnemonic seed phrase
@@ -611,6 +753,11 @@ pub mod wallet {
         #[method(name = "get_new_xpubkey")]
         async fn get_new_xpubkey(&self) -> RpcResult<XPublicKey>;
 
+        /// Get messages to this wallet's BitNames that paid enough
+        #[open_api_method(output_schema(ToSchema = "Vec<PaymailMessage>"))]
+        #[method(name = "get_paymail")]
+        async fn get_paymail(&self) -> RpcResult<Vec<PaymailMessage>>;
+
         /// Get wallet addresses, sorted by base58 encoding
         #[method(name = "get_wallet_addresses")]
         async fn get_wallet_addresses(&self) -> RpcResult<Vec<Address>>;
@@ -630,22 +777,62 @@ pub mod wallet {
         #[method(name = "mine")]
         async fn mine(&self, fee: Option<u64>) -> RpcResult<()>;
 
+        /// List BitNames that this wallet owns, or that its BitNames guard
+        #[open_api_method(output_schema(ToSchema = "Vec<MyBitName>"))]
+        #[method(name = "my_bitnames")]
+        async fn my_bitnames(&self) -> RpcResult<Vec<MyBitName>>;
+
         /// List owned UTXOs
         #[method(name = "my_utxos")]
         async fn my_utxos(&self)
         -> RpcResult<Vec<PointedOutput<FilledOutput>>>;
 
-        /// Register a BitName
+        /// Register a BitName that was reserved in an earlier block
         #[method(name = "register_bitname")]
         async fn register_bitname(
             &self,
             plain_name: String,
-            bitname_data: Option<MutableBitNameData>,
+            payload: Option<PayloadFields>,
+            control: Option<Control>,
+            fee_sats: Option<u64>,
+        ) -> RpcResult<SendResult>;
+
+        /// Reserve a BitName, without revealing it
+        #[method(name = "reserve_bitname")]
+        async fn reserve_bitname(
+            &self,
+            plain_name: String,
+            fee_sats: Option<u64>,
         ) -> RpcResult<Txid>;
 
-        /// Reserve a BitName
-        #[method(name = "reserve_bitname")]
-        async fn reserve_bitname(&self, plain_name: String) -> RpcResult<Txid>;
+        /// See what a transaction would do before signing it
+        #[method(name = "review_transaction")]
+        async fn review_transaction(
+            &self,
+            transaction: PartialTransaction,
+        ) -> RpcResult<TransactionReview>;
+
+        /// Send an encrypted message to a BitName, together with coins. The
+        /// default is the least that the BitName asks for.
+        #[method(name = "send_paymail")]
+        async fn send_paymail(
+            &self,
+            to: NameRef,
+            message: String,
+            value_sats: Option<u64>,
+            fee_sats: u64,
+        ) -> RpcResult<Txid>;
+
+        /// Set what a BitName tells others. Fields that aren't given are
+        /// removed. `second_payload` is in hex, and has at most 479 bytes.
+        #[method(name = "set_bitname_payload")]
+        async fn set_bitname_payload(
+            &self,
+            name: NameRef,
+            payload: PayloadFields,
+            second_payload: Option<String>,
+            fee_sats: u64,
+        ) -> RpcResult<SendResult>;
 
         /// Set the wallet seed from a mnemonic seed phrase
         #[open_api_method(output_schema(ToSchema))]
@@ -671,13 +858,37 @@ pub mod wallet {
             msg: String,
         ) -> RpcResult<Authorization>;
 
-        /// Sign a transaction, and optionally broadcast it.
+        /// Add every signature that this wallet can make. The transaction is
+        /// sent once it is complete, unless `broadcast` is `false`. Review it
+        /// first with `review_transaction`.
+        #[method(name = "sign_partial_transaction")]
+        async fn sign_partial_transaction(
+            &self,
+            transaction: PartialTransaction,
+            broadcast: Option<bool>,
+        ) -> RpcResult<SendResult>;
+
+        /// Sign a transaction, and optionally broadcast it. If it lists no
+        /// approvals, they are filled in.
         #[method(name = "sign_transaction")]
         async fn sign_transaction(
             &self,
             transaction: Transaction,
             broadcast: Option<bool>,
-        ) -> RpcResult<Authorized<Transaction>>;
+        ) -> RpcResult<SendResult>;
+
+        /// Spend coins that a BitName holds. Coins in savings are announced
+        /// first and can be withdrawn after a wait, unless the name is
+        /// Unlocked or `skip_wait` is set, which needs the deepest vault.
+        #[method(name = "spend_bitname_coins")]
+        async fn spend_bitname_coins(
+            &self,
+            name: NameRef,
+            from_savings: bool,
+            payments: Vec<Payment>,
+            fee_sats: u64,
+            skip_wait: Option<bool>,
+        ) -> RpcResult<SendResult>;
 
         /// Verify a signature on a message against the specified public key.
         /// Returns `true` if the signature is valid
@@ -689,28 +900,6 @@ pub mod wallet {
             dst: Dst,
             msg: String,
         ) -> RpcResult<bool>;
-    }
-}
-
-pub mod bitname_commit {
-    use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-    use serde::{Deserialize, Serialize};
-    use serde_with::serde_as;
-
-    /// Wrapper struct for hex-encoded bytes
-    #[serde_as]
-    #[derive(Debug, Deserialize, Serialize)]
-    #[repr(transparent)]
-    #[serde(transparent)]
-    pub struct HexStr(#[serde_as(as = "serde_with::hex::Hex")] pub Vec<u8>);
-
-    #[rpc(client, server)]
-    pub trait Rpc {
-        #[method(name = "bitname_commit")]
-        async fn bitname_commit(
-            &self,
-            bytes: Option<HexStr>,
-        ) -> RpcResult<serde_json::Map<String, serde_json::Value>>;
     }
 }
 

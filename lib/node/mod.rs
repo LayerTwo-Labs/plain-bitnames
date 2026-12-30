@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
@@ -428,6 +428,64 @@ where
             .tip_info
             .map_or(0, |info| info.height);
         Ok(f(&self.state.names().view(&rotxn), main_height)?)
+    }
+
+    /// Read the BitNames together with the tip that they belong to, and the
+    /// names that changed since the block `since`. Those are `None` if they
+    /// aren't known, because that block isn't in the active chain or its undo
+    /// data was pruned.
+    pub fn with_changed_names<F, T>(
+        &self,
+        since: Option<BlockHash>,
+        f: F,
+    ) -> Result<Option<T>, Error>
+    where
+        F: FnOnce(
+            &state::names::Session<'_>,
+            BlockHash,
+            Option<&BTreeSet<BitNameSeqId>>,
+        ) -> T,
+    {
+        let rotxn = self.env.read_txn()?;
+        let names = self.state.names();
+        let (Some(tip), Some(height)) = (
+            self.state.try_get_tip(&rotxn)?,
+            self.state.try_get_height(&rotxn)?,
+        ) else {
+            return Ok(None);
+        };
+        let since_height = match since {
+            Some(since)
+                if self.archive.try_get_header(&rotxn, since)?.is_some()
+                    && self.archive.is_descendant(&rotxn, since, tip)? =>
+            {
+                Some(self.archive.get_height(&rotxn, since)?)
+            }
+            Some(_) | None => None,
+        };
+        let mut changed = since_height.map(|_| BTreeSet::new());
+        if let Some(since_height) = since_height {
+            for height in since_height + 1..=height {
+                match (names.changed_ids(&rotxn, height)?, &mut changed) {
+                    (Some(ids), Some(changed)) => changed.extend(ids),
+                    _ => {
+                        changed = None;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(Some(f(&names.view(&rotxn), tip, changed.as_ref())))
+    }
+
+    /// Outputs that a transaction would spend. They must not be spent yet.
+    pub fn spent_outputs(
+        &self,
+        transaction: &Transaction,
+    ) -> Result<Vec<FilledOutput>, Error> {
+        let rotxn = self.env.read_txn()?;
+        let filled = self.state.fill_transaction(&rotxn, transaction)?;
+        Ok(filled.spent_utxos)
     }
 
     /// Find a BitName by the hash of its name
