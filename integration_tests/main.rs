@@ -9,6 +9,7 @@ mod block_template;
 mod ibd;
 mod integration_test;
 mod mainchain_tls;
+mod node_events;
 mod register_bitname;
 mod setup;
 mod unknown_withdrawal;
