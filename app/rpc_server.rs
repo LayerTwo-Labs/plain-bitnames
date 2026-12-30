@@ -6,14 +6,18 @@ use std::{
 
 use bitcoin::Amount;
 use jsonrpsee::{
-    core::{RpcResult, async_trait, middleware::RpcServiceBuilder},
+    PendingSubscriptionSink, SubscriptionMessage,
+    core::{
+        RpcResult, SubscriptionResult, async_trait,
+        middleware::RpcServiceBuilder,
+    },
     server::Server,
     types::ErrorObject,
 };
 use plain_bitnames::types::{
-    Address, Authorization, BitName, BitNameData, Block, BlockHash,
-    FilledOutput, M6id, MutableBitNameData, OutPoint, PointedOutput,
-    SpentOutput, Transaction, Txid, WithdrawalBundle,
+    Address, Authorization, BitName, BitNameData, Block, BlockHash, BlockIndex,
+    BlockIndexTx, FilledOutput, M6id, MempoolTx, MutableBitNameData, OutPoint,
+    PointedOutput, SpentOutput, Transaction, Txid, WithdrawalBundle,
     authorization::{self, Dst, Signature, VerifyingKey},
     bitname_data::XPublicKey,
     ecies,
@@ -24,6 +28,7 @@ use plain_bitnames::types::{
 use plain_bitnames_app_rpc_api::{
     self as rpc_api, node::TxInfo, typewit::const_marker::Bool,
 };
+use tokio::sync::broadcast::error::RecvError;
 use tower_http::{
     cors::CorsLayer,
     request_id::{
@@ -241,6 +246,24 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
         self.app.node.try_get_block_hash(height).map_err(custom_err)
     }
 
+    async fn get_block_index(
+        &self,
+        block_hash: BlockHash,
+    ) -> RpcResult<BlockIndex> {
+        let (body, events) = self
+            .app
+            .node
+            .get_block_index(block_hash)
+            .map_err(custom_err)?;
+        let txs = body
+            .transactions
+            .iter()
+            .map(BlockIndexTx::new)
+            .collect::<Result<_, _>>()
+            .map_err(custom_err)?;
+        Ok(BlockIndex::new(txs, events))
+    }
+
     async fn get_best_sidechain_block_hash(
         &self,
     ) -> RpcResult<Option<BlockHash>> {
@@ -398,6 +421,14 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
         Ok(height)
     }
 
+    async fn list_mempool(&self) -> RpcResult<Vec<MempoolTx>> {
+        let txs = self.app.node.get_all_transactions().map_err(custom_err)?;
+        txs.into_iter()
+            .map(|authorized| MempoolTx::new(authorized.transaction))
+            .collect::<Result<_, _>>()
+            .map_err(custom_err)
+    }
+
     async fn list_peers(&self) -> RpcResult<Vec<Peer>> {
         let peers = self.app.node.get_active_peers();
         Ok(peers)
@@ -445,6 +476,42 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
             .submit_transaction(&transaction)
             .map_err(custom_err)?;
         Ok(transaction.transaction.txid())
+    }
+}
+
+#[async_trait]
+impl<const ENABLE_PRIVATE_API: bool> rpc_api::events::RpcServer
+    for RpcServerImpl<ENABLE_PRIVATE_API>
+{
+    async fn subscribe_events(
+        &self,
+        pending: PendingSubscriptionSink,
+    ) -> SubscriptionResult {
+        let mut events_rx = self.app.node.subscribe_events();
+        let sink = pending.accept().await?;
+        loop {
+            let event = tokio::select! {
+                () = sink.closed() => return Ok(()),
+                event = events_rx.recv() => event,
+            };
+            let event = match event {
+                Ok(event) => event,
+                Err(RecvError::Lagged(_)) => {
+                    return Err("subscriber lagged behind the events".into());
+                }
+                Err(RecvError::Closed) => {
+                    return Err("event channel closed".into());
+                }
+            };
+            let msg = SubscriptionMessage::new(
+                sink.method_name(),
+                sink.subscription_id(),
+                &event,
+            )?;
+            if sink.send(msg).await.is_err() {
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -940,6 +1007,9 @@ pub async fn run_server(
                     rpc_server_impl.clone(),
                 ),
             )?;
+            rpc_module.merge(rpc_api::events::RpcServer::into_rpc(
+                rpc_server_impl.clone(),
+            ))?;
             rpc_module
                 .merge(rpc_api::node::RpcServer::into_rpc(rpc_server_impl))?;
             server.start(rpc_module)
@@ -984,6 +1054,9 @@ pub async fn run_server(
                 rpc_server_impl.clone(),
             ),
         )?;
+        rpc_module.merge(rpc_api::events::RpcServer::into_rpc(
+            rpc_server_impl.clone(),
+        ))?;
         rpc_module.merge(rpc_api::node::RpcServer::into_rpc(
             rpc_server_impl.clone(),
         ))?;

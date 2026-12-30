@@ -3,8 +3,10 @@ use thiserror::Error;
 use transitive::Transitive;
 
 use crate::{
-    archive, mempool, net, state,
-    types::{AmountOverflowError, proto},
+    archive, mempool, net,
+    node::events,
+    state,
+    types::{AmountOverflowError, BlockHash, proto},
 };
 
 pub mod mainchain_task {
@@ -192,6 +194,8 @@ pub enum Error {
     DbEnv(#[from] env::Error),
     #[error("Database write error")]
     DbWrite(#[from] RwTxnError),
+    #[error("events task error")]
+    Events(#[from] events::Error),
     #[error("I/O error")]
     Io(#[from] std::io::Error),
     #[error("error requesting mainchain ancestors")]
@@ -202,6 +206,8 @@ pub enum Error {
     Net(#[source] Box<net::Error>),
     #[error("net task error")]
     NetTask(#[source] Box<net_task::Error>),
+    #[error("block {block_hash} is not in the active chain")]
+    NotInActiveChain { block_hash: BlockHash },
     #[error("peer info stream closed")]
     PeerInfoRxClosed,
     #[error("Receive mainchain task response cancelled")]

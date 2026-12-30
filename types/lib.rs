@@ -12,6 +12,7 @@ mod address;
 pub use address::Address;
 pub mod authorization;
 pub use authorization::Authorization;
+pub mod bip32;
 pub mod bitname_data;
 pub use bitname_data::{
     BitNameData, BitNameDataUpdates, MutableBitNameData, Update,
@@ -20,6 +21,11 @@ pub mod bitname_seq_id;
 pub use bitname_seq_id::BitNameSeqId;
 pub mod block;
 pub use block::{Block, Body, Coinbase, Header};
+pub mod block_index;
+pub use block_index::{
+    BlockIndex, BlockIndexEvents, BlockIndexOutput, BlockIndexSpend,
+    BlockIndexTx, MempoolTx,
+};
 pub mod constants;
 pub mod ecies;
 pub mod error;
@@ -39,6 +45,7 @@ pub mod keys;
 pub use keys::PublicKey;
 pub mod net;
 pub use nonempty;
+pub mod reservation;
 pub mod schema;
 pub mod state;
 pub mod transaction;
@@ -88,6 +95,15 @@ pub enum WithdrawalBundleStatus {
 pub struct WithdrawalBundleEvent {
     pub m6id: M6id,
     pub status: WithdrawalBundleEventStatus,
+}
+
+/// A change to the tip or the mempool, sent after the change is committed
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type")]
+pub enum NodeEvent {
+    MempoolAdd { txid: Txid, tx: Box<Transaction> },
+    MempoolRemove { txid: Txid },
+    NewTip { hash: BlockHash, height: u32 },
 }
 
 #[serde_as]

@@ -7,7 +7,10 @@ use sneed::{
     env, rwtxn,
 };
 
-use crate::types::{AuthorizedTransaction, OutPoint, Txid, VERSION, Version};
+use crate::{
+    types::{AuthorizedTransaction, OutPoint, Txid, VERSION, Version},
+    util::Watchable,
+};
 
 #[allow(clippy::duplicated_attributes)]
 #[derive(thiserror::Error, transitive::Transitive, Debug)]
@@ -170,5 +173,16 @@ impl MemPool {
             .map(|(_, transaction)| Ok(transaction))
             .collect()
             .map_err(|err| DbError::from(err).into())
+    }
+}
+
+impl Watchable<()> for MemPool {
+    type WatchStream = tokio_stream::wrappers::WatchStream<()>;
+
+    /// Get a signal that notifies whenever the mempool changes
+    fn watch(&self) -> Self::WatchStream {
+        tokio_stream::wrappers::WatchStream::new(
+            self.transactions.watch().clone(),
+        )
     }
 }

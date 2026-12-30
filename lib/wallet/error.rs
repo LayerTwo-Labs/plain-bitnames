@@ -6,24 +6,16 @@ use sneed::{db::error as db, env::error as env, rwtxn::error as rwtxn};
 use thiserror::Error;
 use transitive::Transitive;
 
-use crate::{
-    types::{
-        Address, AmountOverflowError, AmountUnderflowError, Version,
-        ecies::error as ecies, keys::CompressedPublicKey,
-    },
-    wallet::bip32,
+use crate::types::{
+    Address, AmountOverflowError, AmountUnderflowError, Version, bip32,
+    ecies::error as ecies, keys::CompressedPublicKey,
 };
 
 #[derive(Debug, Error)]
 #[error("wallet does not have a seed (set with RPC `set-seed-from-mnemonic`)")]
 pub struct NoSeed;
 
-#[allow(clippy::duplicated_attributes)]
-#[derive(Debug, Error, Transitive)]
-#[transitive(
-    from(bip32::HardenedDeriveError, bip32::Error),
-    from(bip32::NonHardenedDeriveError, bip32::Error)
-)]
+#[derive(Debug, Error)]
 pub(in crate::wallet) enum GetSecret {
     #[error("bip32 error")]
     Bip32(#[from] bip32::Error),
@@ -71,8 +63,6 @@ pub struct PubkeyDoesNotExist {
 #[allow(clippy::duplicated_attributes)]
 #[derive(Debug, Error, Transitive)]
 #[transitive(
-    from(bip32::HardenedDeriveError, bip32::Error),
-    from(bip32::NonHardenedDeriveError, bip32::Error),
     from(db::Clear, db::Error),
     from(db::Delete, db::Error),
     from(db::Get, db::Error),

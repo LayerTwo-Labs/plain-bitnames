@@ -14,7 +14,7 @@ use crate::{
         self, BitName, Hash, InputsMerkleRoot, M6id, OutputsMerkleRoot,
         TxMerkleRoot, Txid,
     },
-    util,
+    reservation, util,
 };
 
 pub mod inputs;
@@ -278,8 +278,8 @@ impl Transaction {
                 ..
             }) => {
                 let implied_commitment =
-                    blake3::keyed_hash(&revealed_nonce, &name_hash.0).into();
-                Some(implied_commitment)
+                    reservation::commitment(&revealed_nonce, &name_hash.0);
+                Some(implied_commitment.into())
             }
             _ => None,
         }
