@@ -12,16 +12,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "addr"
-version = "0.15.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a93b8a41dbe230ad5087cc721f8d41611de654542180586b315d9f4cf6b72bef"
-dependencies = [
- "psl",
- "psl-types",
-]
-
-[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4819,7 +4809,6 @@ checksum = "7edddbd0b52d732b21ad9a5fab5c704c14cd949e5e9a1ec5929a24fded1b904c"
 name = "plain_bitnames"
 version = "0.22.0"
 dependencies = [
- "addr",
  "anyhow",
  "async-lock",
  "bech32",
@@ -4968,7 +4957,6 @@ dependencies = [
  "bip300301_enforcer_integration_tests",
  "bip300301_enforcer_lib",
  "bitcoin",
- "blake3",
  "clap",
  "dotenvy",
  "futures",
@@ -5298,21 +5286,6 @@ dependencies = [
  "prost-types",
  "thiserror 2.0.19",
 ]
-
-[[package]]
-name = "psl"
-version = "2.1.184"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81dc6a90669f481b41cae3005c68efa36bef275b95aa9123a7af7f1c68c6e5b2"
-dependencies = [
- "psl-types",
-]
-
-[[package]]
-name = "psl-types"
-version = "2.0.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 
 [[package]]
 name = "pulldown-cmark"

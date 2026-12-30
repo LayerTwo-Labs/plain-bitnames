@@ -105,6 +105,8 @@ pub struct Wallet {
     utxos: DatabaseUnique<OutPointKey, SerdeBincode<FilledOutput>>,
     /// Coins that a transaction in the mempool already spends
     in_mempool: Arc<RwLock<HashSet<OutPoint>>>,
+    /// Owner keys that were derived to look for names. This is slow.
+    derived_keys: Arc<RwLock<HashMap<u32, [u8; 32]>>>,
     _version: DatabaseUnique<UnitKey, SerdeBincode<Version>>,
 }
 
@@ -234,6 +236,7 @@ impl Wallet {
             stxos,
             utxos,
             in_mempool: Arc::default(),
+            derived_keys: Default::default(),
             _version: version,
         })
     }
@@ -423,10 +426,19 @@ impl Wallet {
             .index_to_pubkey
             .last(&rotxn)?
             .map_or(0, |(index, _)| index + 1);
+        let mut derived = self.derived_keys.write();
+        derived.retain(|index, _| *index >= next);
         for index in next..next.saturating_add(lookahead) {
-            let xpub = self.get_xsecret_key(&rotxn, index)?.xpub();
-            let key = PublicKey(xpub.pubkey);
-            res.insert(key.compress().0.to_bytes(), index);
+            let key = match derived.get(&index) {
+                Some(key) => *key,
+                None => {
+                    let xpub = self.get_xsecret_key(&rotxn, index)?.xpub();
+                    let key = PublicKey(xpub.pubkey).compress().0.to_bytes();
+                    derived.insert(index, key);
+                    key
+                }
+            };
+            res.insert(key, index);
         }
         Ok(res)
     }
@@ -538,6 +550,7 @@ impl Wallet {
         self.stxos.clear(&mut rwtxn)?;
         self.bitname_reservations.clear(&mut rwtxn)?;
         rwtxn.commit()?;
+        self.derived_keys.write().clear();
         Ok(())
     }
 
@@ -924,6 +937,8 @@ impl Wallet {
 
         let mut selected = HashMap::new();
         let mut total = bitcoin::Amount::ZERO;
+        // Value of coins that a transaction in the mempool already spends
+        let mut in_mempool = bitcoin::Amount::ZERO;
         for (outpoint_key, output) in &utxos {
             let outpoint: OutPoint = outpoint_key.into();
             match outpoint {
@@ -958,9 +973,13 @@ impl Wallet {
             if total >= value {
                 break;
             }
-            if excluded.contains(&outpoint)
-                || self.in_mempool.read().contains(&outpoint)
-            {
+            if excluded.contains(&outpoint) {
+                continue;
+            }
+            if self.in_mempool.read().contains(&outpoint) {
+                in_mempool = in_mempool
+                    .checked_add(output.get_value())
+                    .ok_or(AmountOverflowError)?;
                 continue;
             }
             total = total
@@ -969,7 +988,13 @@ impl Wallet {
             selected.insert(outpoint, output.clone());
         }
         if total < value {
-            return Err(Error::NotEnoughFunds);
+            let with_mempool =
+                total.checked_add(in_mempool).ok_or(AmountOverflowError)?;
+            return Err(if with_mempool < value {
+                Error::NotEnoughFunds
+            } else {
+                Error::FundsInMempool
+            });
         }
         Ok((total, selected))
     }
@@ -1284,6 +1309,7 @@ impl Watchable<()> for Wallet {
             stxos,
             utxos,
             in_mempool: _,
+            derived_keys: _,
             _version: _,
         } = self;
         let watchables = [

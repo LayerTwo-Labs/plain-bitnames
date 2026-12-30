@@ -50,6 +50,11 @@ pub enum Error {
     ComputeFee(#[from] plain_bitnames::types::ComputeFeeError),
     #[error("failed to encrypt: {0}")]
     Encrypt(String),
+    #[error(
+        "{0} can't be sold yet, because an older reservation could still claim \
+         the name"
+    )]
+    Frozen(NameLabel),
     #[error("io error")]
     Io(#[from] std::io::Error),
     #[error("Invalid mainchain gRPC TLS config")]

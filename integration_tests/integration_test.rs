@@ -13,7 +13,7 @@ use plain_bitnames::types::transaction::outpoint::DEPOSIT_MATURITY;
 use plain_bitnames_app_rpc_api::node::RpcClient as _;
 
 use crate::{
-    batch_icann::batch_icann_trial,
+    bitnames::{bitnames_trial, icann_trial},
     block_template::block_template_trial,
     ibd::{
         ibd_trial, reorg_across_deposit_trial, reorg_across_peg_history_trial,
@@ -118,7 +118,9 @@ async fn deposit_withdraw_roundtrip(
     // as later blocks build on it.
     let rpc = &sidechain_post_setup.rpc_client;
     let dest = rpc.get_new_address().await?;
-    let txid = rpc.create_transfer(dest, 1_000_000, 1_000, None).await?;
+    let txid = rpc
+        .create_transfer(dest.into(), 1_000_000, 1_000, None)
+        .await?;
     let mut included_in = None;
     // check that everything is ok after BMM'ing 3 blocks
     for _ in 0..3 {
@@ -181,7 +183,12 @@ pub fn tests(
     failure_collector: TestFailureCollector,
 ) -> Vec<AsyncTrial<BoxFuture<'static, anyhow::Result<()>>>> {
     vec![
-        batch_icann_trial(
+        icann_trial(
+            bin_paths.clone(),
+            file_registry.clone(),
+            failure_collector.clone(),
+        ),
+        bitnames_trial(
             bin_paths.clone(),
             file_registry.clone(),
             failure_collector.clone(),

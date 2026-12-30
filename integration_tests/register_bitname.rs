@@ -14,8 +14,13 @@ use bip300301_enforcer_integration_tests::{
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
-use plain_bitnames::types::{MutableBitNameData, Txid};
-use plain_bitnames_app_rpc_api::wallet::RpcClient as _;
+use plain_bitnames::types::{
+    Txid,
+    name::{NameRef, PayloadFields},
+};
+use plain_bitnames_app_rpc_api::{
+    names::SendResult, node::RpcClient as _, wallet::RpcClient as _,
+};
 use tokio::time::sleep;
 use tracing::Instrument as _;
 
@@ -75,23 +80,24 @@ async fn register_bitname_task(
     tracing::info!("Reserving BitName");
     let _: Txid = post_setup
         .rpc_client
-        .reserve_bitname(PLAINTEXT_NAME.to_owned())
+        .reserve_bitname(PLAINTEXT_NAME.to_owned(), None)
         .await?;
     post_setup.bmm_single(&mut enforcer_post_setup).await?;
-    tracing::info!("Generating xpubkey");
-    let xpk = post_setup.rpc_client.get_new_xpubkey().await?;
     tracing::info!("Registering BitName");
-    let _: Txid = post_setup
+    let res = post_setup
         .rpc_client
         .register_bitname(
             PLAINTEXT_NAME.to_owned(),
-            Some(MutableBitNameData {
-                xpubkey: Some(xpk),
-                ..Default::default()
-            }),
+            Some(PayloadFields::default()),
+            None,
+            None,
         )
         .await?;
+    anyhow::ensure!(matches!(res, SendResult::Sent { .. }), "{res:?}");
     post_setup.bmm_single(&mut enforcer_post_setup).await?;
+    let name = NameRef::Name(PLAINTEXT_NAME.to_owned());
+    let details = post_setup.rpc_client.bitname(name).await?;
+    anyhow::ensure!(details.info.row.owner.is_some());
     // Cleanup
     {
         drop(post_setup);
@@ -129,7 +135,7 @@ pub fn register_bitname_trial(
     failure_collector: TestFailureCollector,
 ) -> AsyncTrial<BoxFuture<'static, anyhow::Result<()>>> {
     AsyncTrial::new(
-        "vote",
+        "register_bitname",
         register_bitname(bin_paths).boxed(),
         file_registry,
         failure_collector,

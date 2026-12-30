@@ -66,7 +66,7 @@ pub fn show(app: &App, ui: &mut egui::Ui, details: &BitNameDetails) {
     let mut row = |name: &str, value: String| {
         ui.horizontal(|ui| {
             ui.add_sized((140., 18.), egui::Label::new(name));
-            ui.add_sized((460., 18.), |ui: &mut egui::Ui| {
+            ui.add_sized((540., 18.), |ui: &mut egui::Ui| {
                 ui.monospace_selectable_singleline(true, value)
             });
         });

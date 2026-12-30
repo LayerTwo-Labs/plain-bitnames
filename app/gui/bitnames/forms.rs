@@ -148,7 +148,9 @@ pub fn text_field(
 }
 
 pub fn parse_btc(text: &str) -> anyhow::Result<bitcoin::Amount> {
-    bitcoin::Amount::from_str_in(text.trim(), bitcoin::Denomination::Bitcoin)
+    let text = text.trim();
+    anyhow::ensure!(!text.is_empty(), "enter an amount and a fee in BTC");
+    bitcoin::Amount::from_str_in(text, bitcoin::Denomination::Bitcoin)
         .map_err(|err| anyhow::anyhow!("invalid amount `{text}`: {err}"))
 }
 

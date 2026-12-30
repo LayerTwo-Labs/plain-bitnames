@@ -232,21 +232,13 @@ impl PayloadStore {
         if old_level == Some(level) {
             return Ok(());
         }
-        self.level
-            .put(rwtxn, &(), &level)
-            .map_err(Error::from)?;
-        self.missing
-            .clear(rwtxn)
-            .map_err(Error::from)?;
+        self.level.put(rwtxn, &(), &level).map_err(Error::from)?;
+        self.missing.clear(rwtxn).map_err(Error::from)?;
         if level < NodeLevel::SecondPayloads {
-            self.table_3
-                .clear(rwtxn)
-                .map_err(Error::from)?;
+            self.table_3.clear(rwtxn).map_err(Error::from)?;
         }
         if level < NodeLevel::Names {
-            self.table_2
-                .clear(rwtxn)
-                .map_err(Error::from)?;
+            self.table_2.clear(rwtxn).map_err(Error::from)?;
             return Ok(());
         }
         let mut starting_names = start::starting_names(network)

@@ -35,7 +35,7 @@ impl Transfer {
         ui.add_sized((250., 10.), |ui: &mut egui::Ui| {
             ui.horizontal(|ui| {
                 let dest_edit = egui::TextEdit::singleline(&mut self.dest)
-                    .hint_text("address, BitName, or name (savings)")
+                    .hint_text("address or BitName")
                     .desired_width(240.);
                 ui.add(dest_edit);
             })

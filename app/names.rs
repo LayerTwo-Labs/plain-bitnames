@@ -674,11 +674,15 @@ impl App {
         if pay_to.name().is_some_and(|(payee, _)| payee == id) {
             return Err(Error::PaysSoldName);
         }
-        if !self
-            .node
-            .with_names(|names, _| Ok(names.get_row(id)?.is_unlocked()))?
-        {
+        let (is_unlocked, is_frozen) = self.node.with_names(|names, now| {
+            let is_unlocked = names.get_row(id)?.is_unlocked();
+            Ok((is_unlocked, names.side(id)?.is_frozen(now)))
+        })?;
+        if !is_unlocked {
             return Err(Error::NotForSale(self.label(id)));
+        }
+        if is_frozen {
+            return Err(Error::Frozen(self.label(id)));
         }
         let (spend_height, main_height) = self.next_heights()?;
         let mut tx = self.wallet.create_transfer(
@@ -962,16 +966,18 @@ impl App {
         let memo = ecies::encrypt(rand::rng(), &key, message.as_bytes())
             .map_err(|err| Error::Encrypt(format!("{err:?}")))?;
         let (spend_height, main_height) = self.next_heights()?;
-        let tx = self.wallet.create_transfer(
+        let value = value.unwrap_or(Amount::from_sat(min_value));
+        let mut tx = self.wallet.create_transfer(
             spend_height,
             main_height,
-            &[(
-                CoinOwner::spending(id),
-                value.unwrap_or(Amount::from_sat(min_value)),
-            )],
+            &[(CoinOwner::spending(id), value)],
             fee,
-            Some(memo),
+            None,
         )?;
+        // The message goes with the coin, so that the receiver finds both
+        let mut outputs: Vec<_> = tx.outputs.into_iter().collect();
+        outputs[0].memo = memo;
+        tx.outputs = outputs.into();
         self.sign_and_send(tx)
     }
 

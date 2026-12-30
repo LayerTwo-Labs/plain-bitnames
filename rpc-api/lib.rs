@@ -228,14 +228,16 @@ pub mod node {
             /// This trait exists only as a bound, and should not be implemented
             /// manually
             #[open_api(ref_schemas[
-                Address, Authorization, CoinOwner, CoinVersion, Friend, FriendChange, GroupKind, NameOp, NameSetup, Owner, PendingKind, PublicKey, RevealedName, UnitsNeeded, Witness, BitNameSeqId, BitName,
-                BitcoinOutputContent, Block,
-                BlockHash, BlockVerbose, Body, BodyVerbose, Coinbase,
-                CoinbaseTxid, Header, M6id, MerkleRoot,
-                OutPoint, Output, OutputContent, Outputs, Signature,
+                Address, Authorization, BitName, BitNameSeqId,
+                BitcoinOutputContent, Block, BlockHash, BlockVerbose, Body,
+                BodyVerbose, CoinOwner, CoinVersion, Coinbase, CoinbaseTxid,
+                Friend, FriendChange, GroupKind, Header, M6id, MerkleRoot,
+                NameOp, NameSetup, OutPoint, Output, OutputContent, Outputs,
+                Owner, PendingKind, PublicKey, RevealedName, Signature,
                 Transaction, TransactionData, TransactionVerbose, Txid,
-                WithdrawalOutputContent, schema::BitcoinAddr,
-                schema::BitcoinBlockHash, schema::BitcoinOutPoint,
+                UnitsNeeded, WithdrawalOutputContent, Witness,
+                schema::BitcoinAddr, schema::BitcoinBlockHash,
+                schema::BitcoinOutPoint,
             ])]
             #[rpc(server, server_bounds(Self: private::Sealed))]
             pub trait Rpc {

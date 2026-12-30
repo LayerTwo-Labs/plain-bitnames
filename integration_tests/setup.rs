@@ -257,13 +257,15 @@ impl Sidechain for PostSetup {
         txid: bitcoin::Txid,
     ) -> Result<(), Self::ConfirmDepositError> {
         let is_expected = |utxo: &PointedOutput<FilledOutput>| {
-            utxo.output.address.to_string() == address
+            utxo.output
+                .owner
+                .address()
+                .is_some_and(|owner| owner.to_string() == address)
                 && match utxo.output.content {
                     FilledOutputContent::Bitcoin(utxo_value) => {
                         utxo_value.0 == value
                     }
                     FilledOutputContent::BitcoinWithdrawal { .. }
-                    | FilledOutputContent::BitName(_)
                     | FilledOutputContent::BitNameReservation(_, _) => false,
                 }
                 && match utxo.outpoint {

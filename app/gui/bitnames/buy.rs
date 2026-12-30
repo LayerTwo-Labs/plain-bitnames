@@ -39,12 +39,7 @@ impl Buy {
         );
         text_field(ui, "Name", "alice", &mut self.name);
         text_field(ui, "Price", "BTC", &mut self.price);
-        text_field(
-            ui,
-            "Pay to",
-            "address or another BitName of the seller",
-            &mut self.pay_to,
-        );
+        text_field(ui, "Pay to", "address or BitName", &mut self.pay_to);
         ui.separator();
         ui.label("After the sale:");
         self.control.show(ui);

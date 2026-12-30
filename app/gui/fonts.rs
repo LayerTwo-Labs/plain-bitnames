@@ -35,5 +35,15 @@ pub static FONT_DEFINITIONS: LazyLock<FontDefinitions> = LazyLock::new(|| {
         .get_mut(&FontFamily::Monospace)
         .unwrap()
         .insert(1, "Noto Sans Mono Nerd Regular".to_owned());
+    // Without the `default_fonts` feature of eframe, there is no other font
+    // for proportional text, and it would be invisible
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .extend([
+            "Noto Sans Mono Nerd Regular".to_owned(),
+            "Fira Mono Nerd Regular".to_owned(),
+        ]);
     fonts
 });

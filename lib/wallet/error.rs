@@ -125,6 +125,10 @@ pub enum Error {
     NoBitnameReservation { plain_name: String },
     #[error("not enough funds")]
     NotEnoughFunds,
+    #[error(
+        "not enough funds until the wallet's last transactions are in a block"
+    )]
+    FundsInMempool,
     #[error("failed to parse mnemonic seed phrase")]
     ParseMnemonic(#[from] bip39::ErrorKind),
     #[error(transparent)]
