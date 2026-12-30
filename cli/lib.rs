@@ -10,20 +10,23 @@ use http::HeaderMap;
 use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder};
 use plain_bitnames_app_rpc_api::{
     self as rpc_api,
-    bitname_commit::RpcClient as _,
     node::{PrivateRpcClient as _, RpcClient as _, get_block::RpcClient as _},
     typewit::const_marker::Bool,
     wallet::RpcClient as _,
 };
 use plain_bitnames_types::{
-    Address, BitName, BlockHash, M6id, MutableBitNameData, PublicKey,
-    THIS_SIDECHAIN, Txid,
+    Address, BlockHash, M6id, PublicKey, THIS_SIDECHAIN, Txid,
     authorization::{Dst, Signature},
+    name::Destination,
     net::PeerAddress,
     wallet::TransferDests,
 };
 use tracing_subscriber::layer::SubscriberExt as _;
 use url::Url;
+
+mod names;
+
+pub use names::NameCommand;
 
 struct JsonParser<T>(PhantomData<T>);
 
@@ -44,10 +47,8 @@ impl<T> JsonParser<T> {
 pub enum Command {
     /// Get balance in sats
     Balance,
-    /// Retrieve data for a single BitName
-    BitnameData { bitname_id: BitName },
-    /// List all BitNames
-    Bitnames,
+    #[command(flatten)]
+    Names(NameCommand),
     /// Connect a block for which a BMM request was included in the specified
     /// mainchain block. The block is the JSON returned by `get-block-template`.
     ConnectBlock {
@@ -56,17 +57,18 @@ pub enum Command {
     },
     /// Connect to a peer
     ConnectPeer { addr: PeerAddress },
-    /// Deposit to address
+    /// Deposit to an address, a BitName, or `<BitName> (savings)`
     CreateDeposit {
-        address: Address,
+        address: Destination,
         #[arg(long)]
         value_sats: u64,
         #[arg(long)]
         fee_sats: u64,
     },
-    /// Create a tx that transfers funds to the specified address
+    /// Create a tx that transfers funds to an address, a BitName, or
+    /// `<BitName> (savings)`
     CreateTransfer {
-        dest: Address,
+        dest: Destination,
         #[arg(long)]
         value_sats: u64,
         #[arg(long)]
@@ -113,8 +115,9 @@ pub enum Command {
     /// Delete peer from known_peers DB.
     /// Connections to the peer are not terminated.
     ForgetPeer { addr: PeerAddress },
-    /// Format a deposit address
-    FormatDepositAddress { address: Address },
+    /// Format a deposit address for an address, a BitName, or
+    /// `<BitName> (savings)`
+    FormatDepositAddress { address: Destination },
     /// Generate a mnemonic seed phrase
     GenerateMnemonic,
     /// Get the best mainchain block hash
@@ -185,23 +188,17 @@ pub enum Command {
     OpenApiSchema,
     /// Get pending withdrawal bundle
     PendingWithdrawalBundle,
-    /// Register a BitName
-    RegisterBitname {
-        plaintext_name: String,
-        #[command(flatten)]
-        bitname_data: Box<MutableBitNameData>,
-    },
     /// Remove a tx from the mempool
     RemoveFromMempool { txid: Txid },
-    /// Reserve a BitName
-    ReserveBitname { plaintext_name: String },
-    /// Resolve a commitment from a BitName
-    ResolveCommit {
-        bitname_id: BitName,
-        field_name: String,
-    },
     /// Set the wallet seed from a mnemonic seed phrase
     SetSeedFromMnemonic { mnemonic: String },
+    /// Show which data this node keeps about BitNames, or change it: 1 for only
+    /// what is needed to check blocks, 2 to add plaintext names and payloads,
+    /// 3 to add second payloads
+    NodeLevel {
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=3))]
+        level: Option<u8>,
+    },
     /// Get total sidechain wealth
     SidechainWealth,
     /// Sign an arbitrary message with the specified public key
@@ -247,40 +244,6 @@ pub enum Command {
         #[arg(long)]
         msg: String,
     },
-}
-
-async fn resolve_commit<RpcClient>(
-    bitname_id: BitName,
-    field_name: String,
-    rpc_client: &RpcClient,
-) -> anyhow::Result<Option<serde_json::Value>>
-where
-    RpcClient: ClientT + Sync,
-{
-    let bitname_data = rpc_client.bitname_data(bitname_id).await?;
-    let socket_addr = bitname_data
-        .mutable_data
-        .socket_addr_v4
-        .map(SocketAddr::from)
-        .or_else(|| {
-            bitname_data
-                .mutable_data
-                .socket_addr_v6
-                .map(SocketAddr::from)
-        })
-        .ok_or_else(|| anyhow::anyhow!("No IP/port address resolved"))?;
-    let commitment = bitname_data
-        .mutable_data
-        .commitment
-        .ok_or_else(|| anyhow::anyhow!("No commitment resolved"))?;
-    let http_client =
-        HttpClientBuilder::default().build(format!("http://{socket_addr}"))?;
-    let mut bitname_commit = http_client.bitname_commit(None).await?;
-    let canonical_bytes = serde_json_canonicalizer::to_vec(&bitname_commit)?;
-    let canonical_hash: plain_bitnames_types::Hash =
-        blake3::hash(&canonical_bytes).into();
-    anyhow::ensure!(commitment == canonical_hash);
-    Ok(bitname_commit.remove(&field_name))
 }
 
 const DEFAULT_RPC_ADDR: SocketAddr = SocketAddr::new(
@@ -337,14 +300,7 @@ where
             let balance = rpc_client.balance().await?;
             serde_json::to_string_pretty(&balance)?
         }
-        Command::BitnameData { bitname_id } => {
-            let bitname_data = rpc_client.bitname_data(bitname_id).await?;
-            serde_json::to_string_pretty(&bitname_data)?
-        }
-        Command::Bitnames => {
-            let bitnames = rpc_client.bitnames().await?;
-            serde_json::to_string_pretty(&bitnames)?
-        }
+        Command::Names(command) => names::handle(rpc_client, command).await?,
         Command::ConnectBlock {
             block,
             main_block_hash,
@@ -541,30 +497,15 @@ where
                 rpc_client.pending_withdrawal_bundle().await?;
             serde_json::to_string_pretty(&withdrawal_bundle)?
         }
-        Command::RegisterBitname {
-            plaintext_name,
-            bitname_data,
-        } => {
-            let txid = rpc_client
-                .register_bitname(plaintext_name, Some(*bitname_data))
-                .await?;
-            format!("{txid}")
-        }
         Command::RemoveFromMempool { txid } => {
             let () = rpc_client.remove_from_mempool(txid).await?;
             String::default()
         }
-        Command::ReserveBitname { plaintext_name } => {
-            let txid = rpc_client.reserve_bitname(plaintext_name).await?;
-            format!("{txid}")
-        }
-        Command::ResolveCommit {
-            bitname_id,
-            field_name,
-        } => {
-            let res =
-                resolve_commit(bitname_id, field_name, rpc_client).await?;
-            serde_json::to_string_pretty(&res)?
+        Command::NodeLevel { level } => {
+            if let Some(level) = level {
+                rpc_client.set_node_level(level).await?;
+            }
+            format!("{}", rpc_client.node_level().await?)
         }
         Command::SetSeedFromMnemonic { mnemonic } => {
             let () = rpc_client.set_seed_from_mnemonic(mnemonic).await?;

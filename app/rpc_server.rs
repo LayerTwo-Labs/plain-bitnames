@@ -1,8 +1,4 @@
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    net::SocketAddr,
-};
+use std::{collections::HashSet, net::SocketAddr};
 
 use bitcoin::Amount;
 use jsonrpsee::{
@@ -10,19 +6,30 @@ use jsonrpsee::{
     server::Server,
     types::ErrorObject,
 };
-use plain_bitnames::types::{
-    Address, Authorization, BitName, BitNameData, Block, BlockHash,
-    FilledOutput, M6id, MutableBitNameData, OutPoint, PointedOutput,
-    SpentOutput, Transaction, Txid, WithdrawalBundle,
-    authorization::{self, Dst, Signature, VerifyingKey},
-    bitname_data::XPublicKey,
-    ecies,
-    keys::PublicKey,
-    net::{Peer, PeerAddress},
-    wallet::{Balance, TransferDests},
+use plain_bitnames::{
+    payloads::NodeLevel,
+    state::OwnerSet,
+    types::{
+        Address, Authorization, BitNameSeqId, Block, BlockHash, CoinOwner,
+        FilledOutput, M6id, OutPoint, PointedOutput, PublicKey, SpentOutput,
+        Transaction, Txid, WithdrawalBundle, XPublicKey,
+        authorization::{self, Dst, Signature, VerifyingKey},
+        ecies,
+        name::{Destination, NameOp, NameRef, PayloadFields},
+        net::{Peer, PeerAddress},
+        transaction::PartialTransaction,
+        wallet::{Balance, TransferDests},
+    },
 };
 use plain_bitnames_app_rpc_api::{
-    self as rpc_api, node::TxInfo, typewit::const_marker::Bool,
+    self as rpc_api,
+    names::{
+        BitNameDetails, Control, ListBitNames, MyBitName, NameAlert, NameLabel,
+        PaymailMessage, Payment, ResolvedDestination, SendResult,
+        TransactionReview,
+    },
+    node::TxInfo,
+    typewit::const_marker::Bool,
 };
 use tower_http::{
     cors::CorsLayer,
@@ -44,6 +51,17 @@ where
 {
     let error = anyhow::Error::from(error);
     custom_err_msg(format!("{error:#}"))
+}
+
+fn decode_memo(memo: Option<String>) -> RpcResult<Option<Vec<u8>>> {
+    memo.map(const_hex::decode).transpose().map_err(custom_err)
+}
+
+fn address_owners(addresses: HashSet<Address>) -> OwnerSet {
+    OwnerSet {
+        addresses,
+        names: HashSet::new(),
+    }
 }
 
 pub struct PrivateOnlyRpcServerImpl;
@@ -117,7 +135,16 @@ impl rpc_api::node::PrivateRpcServer for RpcServerImpl<true> {
     }
 
     async fn remove_from_mempool(&self, txid: Txid) -> RpcResult<()> {
-        self.app.node.remove_from_mempool(txid).map_err(custom_err)
+        self.app
+            .node
+            .remove_from_mempool(txid)
+            .map_err(custom_err)?;
+        self.app.update().map_err(custom_err)
+    }
+
+    async fn set_node_level(&self, level: u8) -> RpcResult<()> {
+        let level = NodeLevel::try_from(level).map_err(custom_err)?;
+        self.app.node.set_level(level).map_err(custom_err)
     }
 
     async fn stop(&self) {
@@ -174,7 +201,7 @@ impl<const ENABLE_PRIVATE_API: bool>
         let plain_bitnames::types::Body {
             coinbase,
             transactions,
-            authorizations,
+            witnesses,
         } = self.app.node.get_body(block_hash).map_err(custom_err)?;
         let transactions_verbose = transactions
             .into_iter()
@@ -189,7 +216,7 @@ impl<const ENABLE_PRIVATE_API: bool>
         let body = rpc_api::node::get_block::BodyVerbose {
             coinbase,
             transactions: transactions_verbose,
-            authorizations,
+            witnesses,
         };
         let block_verbose =
             rpc_api::node::get_block::BlockVerbose { header, body };
@@ -201,18 +228,35 @@ impl<const ENABLE_PRIVATE_API: bool>
 impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
     for RpcServerImpl<ENABLE_PRIVATE_API>
 {
-    async fn bitname_data(
-        &self,
-        bitname_id: BitName,
-    ) -> RpcResult<BitNameData> {
-        self.app
-            .node
-            .get_current_bitname_data(&bitname_id)
-            .map_err(custom_err)
+    async fn bitname(&self, name: NameRef) -> RpcResult<BitNameDetails> {
+        let id = self.app.get_name(&name).map_err(custom_err)?;
+        self.app.detail(id).map_err(custom_err)
     }
 
-    async fn bitnames(&self) -> RpcResult<Vec<(BitName, BitNameData)>> {
-        self.app.node.bitnames().map_err(custom_err)
+    async fn bitname_id(
+        &self,
+        name: NameRef,
+    ) -> RpcResult<Option<BitNameSeqId>> {
+        self.app.resolve_name(&name).map_err(custom_err)
+    }
+
+    async fn bitnames(
+        &self,
+        page: Option<ListBitNames>,
+    ) -> RpcResult<Vec<BitNameDetails>> {
+        let ListBitNames { start, limit } = page.unwrap_or_default();
+        let start = start
+            .map(|start| self.app.get_name(&start))
+            .transpose()
+            .map_err(custom_err)?;
+        self.app.list_names(start, limit).map_err(custom_err)
+    }
+
+    async fn bitnames_listing(
+        &self,
+        name: NameRef,
+    ) -> RpcResult<Vec<NameLabel>> {
+        self.app.names_listing(&name).map_err(custom_err)
     }
 
     async fn connect_block(
@@ -274,8 +318,23 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
             .map_err(custom_err)
     }
 
-    async fn get_paymail(&self) -> RpcResult<HashMap<OutPoint, FilledOutput>> {
-        self.app.get_paymail(None).map_err(custom_err)
+    async fn get_bitname_utxos(
+        &self,
+        name: NameRef,
+    ) -> RpcResult<Vec<PointedOutput<FilledOutput>>> {
+        let id = self.app.get_name(&name).map_err(custom_err)?;
+        let utxos = self
+            .app
+            .node
+            .get_utxos_by_owners(&OwnerSet {
+                addresses: HashSet::new(),
+                names: HashSet::from([id]),
+            })
+            .map_err(custom_err)?
+            .into_iter()
+            .map(|(outpoint, output)| PointedOutput { outpoint, output })
+            .collect();
+        Ok(utxos)
     }
 
     async fn get_stxos(
@@ -285,7 +344,7 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
         let res = self
             .app
             .node
-            .get_stxos_by_addresses(&addresses)
+            .get_stxos_by_owners(&address_owners(addresses))
             .map_err(custom_err)?
             .into_iter()
             .map(|(outpoint, output)| PointedOutput { outpoint, output })
@@ -354,7 +413,7 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
         let res = self
             .app
             .node
-            .get_utxos_by_addresses(&addresses)
+            .get_utxos_by_owners(&address_owners(addresses))
             .map_err(custom_err)?
             .into_iter()
             .map(|(outpoint, output)| PointedOutput { outpoint, output })
@@ -421,6 +480,17 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
         Ok(res)
     }
 
+    async fn node_level(&self) -> RpcResult<u8> {
+        self.app.node.level().map(u8::from).map_err(custom_err)
+    }
+
+    async fn resolve_destination(
+        &self,
+        dest: Destination,
+    ) -> RpcResult<ResolvedDestination> {
+        self.app.resolve_destination(&dest).map_err(custom_err)
+    }
+
     async fn pending_withdrawal_bundle(
         &self,
     ) -> RpcResult<Option<WithdrawalBundle>> {
@@ -448,24 +518,120 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
     }
 }
 
+impl RpcServerImpl<true> {
+    fn transfer(
+        &self,
+        dests: &[(CoinOwner, Amount)],
+        fee_sats: u64,
+        memo: Option<String>,
+    ) -> RpcResult<Txid> {
+        let memo = decode_memo(memo)?;
+        let (spend_height, main_height) =
+            self.app.next_heights().map_err(custom_err)?;
+        let tx = self
+            .app
+            .wallet
+            .create_transfer(
+                spend_height,
+                main_height,
+                dests,
+                Amount::from_sat(fee_sats),
+                memo,
+            )
+            .map_err(custom_err)?;
+        self.app.sign_and_send(tx).map_err(custom_err)
+    }
+}
+
 #[async_trait]
 impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
     async fn balance(&self) -> RpcResult<Balance> {
         self.app.wallet.get_balance().map_err(custom_err)
     }
 
+    async fn bitname_op(
+        &self,
+        op: NameOp,
+        fee_sats: u64,
+    ) -> RpcResult<SendResult> {
+        self.app
+            .name_op(op, Amount::from_sat(fee_sats))
+            .map_err(custom_err)
+    }
+
+    async fn bitname_alerts(&self) -> RpcResult<Vec<NameAlert>> {
+        self.app.alerts().map_err(custom_err)
+    }
+
+    async fn buy_bitname(
+        &self,
+        name: NameRef,
+        price_sats: u64,
+        pay_to: Destination,
+        control: Option<Control>,
+        fee_sats: u64,
+    ) -> RpcResult<SendResult> {
+        let id = self.app.get_name(&name).map_err(custom_err)?;
+        let pay_to =
+            self.app.resolve_destination(&pay_to).map_err(custom_err)?;
+        self.app
+            .buy_name(
+                id,
+                Amount::from_sat(price_sats),
+                pay_to.owner,
+                control.unwrap_or_default(),
+                Amount::from_sat(fee_sats),
+            )
+            .map_err(custom_err)
+    }
+
+    async fn cancel_savings_withdrawal(
+        &self,
+        name: NameRef,
+        fee_sats: u64,
+    ) -> RpcResult<SendResult> {
+        let id = self.app.get_name(&name).map_err(custom_err)?;
+        self.app
+            .cancel_withdrawals(id, Amount::from_sat(fee_sats))
+            .map_err(custom_err)
+    }
+
+    async fn change_bitname_name(
+        &self,
+        name: NameRef,
+        new_plain_name: String,
+        fee_sats: u64,
+    ) -> RpcResult<SendResult> {
+        let id = self.app.get_name(&name).map_err(custom_err)?;
+        self.app
+            .change_name(id, &new_plain_name, Amount::from_sat(fee_sats))
+            .map_err(custom_err)
+    }
+
+    async fn complete_savings_withdrawal(
+        &self,
+        outpoint: OutPoint,
+        fee_sats: u64,
+    ) -> RpcResult<SendResult> {
+        self.app
+            .complete_withdrawal(outpoint, Amount::from_sat(fee_sats))
+            .map_err(custom_err)
+    }
+
     async fn create_deposit(
         &self,
-        address: Address,
+        address: Destination,
         value_sats: u64,
         fee_sats: u64,
     ) -> RpcResult<bitcoin::Txid> {
+        let dest =
+            self.app.resolve_destination(&address).map_err(custom_err)?;
         let app = self.app.clone();
         tokio::task::spawn_blocking(move || {
             app.deposit_blocking(
-                address,
-                bitcoin::Amount::from_sat(value_sats),
-                bitcoin::Amount::from_sat(fee_sats),
+                dest.owner,
+                Amount::from_sat(value_sats),
+                Amount::from_sat(fee_sats),
             )
             .map_err(custom_err)
         })
@@ -475,45 +641,17 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
 
     async fn create_transfer(
         &self,
-        dest: Address,
+        dest: Destination,
         value_sats: u64,
         fee_sats: u64,
         memo: Option<String>,
     ) -> RpcResult<Txid> {
-        let memo = match memo {
-            None => None,
-            Some(memo) => {
-                let hex = const_hex::decode(memo).map_err(custom_err)?;
-                Some(hex)
-            }
-        };
-        let spend_height = self
-            .app
-            .node
-            .try_get_tip_height()
-            .map_err(custom_err)?
-            .map_or(0, |height| height + 1);
-        let main_height = self
-            .app
-            .node
-            .try_get_mainchain_tip_height()
-            .map_err(custom_err)?
-            .unwrap_or(0);
-        let tx = self
-            .app
-            .wallet
-            .create_transfer(
-                spend_height,
-                main_height,
-                dest,
-                Amount::from_sat(value_sats),
-                Amount::from_sat(fee_sats),
-                memo,
-            )
-            .map_err(custom_err)?;
-        let txid = tx.txid();
-        let () = self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
+        let dest = self.app.resolve_destination(&dest).map_err(custom_err)?;
+        self.transfer(
+            &[(dest.owner, Amount::from_sat(value_sats))],
+            fee_sats,
+            memo,
+        )
     }
 
     async fn create_transfer_many(
@@ -522,46 +660,14 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
         fee_sats: u64,
         memo: Option<String>,
     ) -> RpcResult<Txid> {
-        let memo = match memo {
-            None => None,
-            Some(memo) => {
-                let hex = const_hex::decode(memo).map_err(custom_err)?;
-                Some(hex)
-            }
-        };
-        let dests = dests
+        let dests: Vec<_> = dests
             .0
             .into_iter()
             .map(|(address, value_sats)| {
-                (address, Amount::from_sat(value_sats))
+                (CoinOwner::Address(address), Amount::from_sat(value_sats))
             })
             .collect();
-        let spend_height = self
-            .app
-            .node
-            .try_get_tip_height()
-            .map_err(custom_err)?
-            .map_or(0, |height| height + 1);
-        let main_height = self
-            .app
-            .node
-            .try_get_mainchain_tip_height()
-            .map_err(custom_err)?
-            .unwrap_or(0);
-        let tx = self
-            .app
-            .wallet
-            .create_transaction_many(
-                spend_height,
-                main_height,
-                &dests,
-                Amount::from_sat(fee_sats),
-                memo,
-            )
-            .map_err(custom_err)?;
-        let txid = tx.txid();
-        let () = self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
+        self.transfer(&dests, fee_sats, memo)
     }
 
     async fn create_withdrawal(
@@ -571,18 +677,8 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
         fee_sats: u64,
         mainchain_fee_sats: u64,
     ) -> RpcResult<Txid> {
-        let spend_height = self
-            .app
-            .node
-            .try_get_tip_height()
-            .map_err(custom_err)?
-            .map_or(0, |height| height + 1);
-        let main_height = self
-            .app
-            .node
-            .try_get_mainchain_tip_height()
-            .map_err(custom_err)?
-            .unwrap_or(0);
+        let (spend_height, main_height) =
+            self.app.next_heights().map_err(custom_err)?;
         let tx = self
             .app
             .wallet
@@ -595,9 +691,7 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
                 Amount::from_sat(fee_sats),
             )
             .map_err(custom_err)?;
-        let txid = tx.txid();
-        let () = self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
+        self.app.sign_and_send(tx).map_err(custom_err)
     }
 
     async fn decrypt_msg(
@@ -625,10 +719,13 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
 
     async fn format_deposit_address(
         &self,
-        address: Address,
+        address: Destination,
     ) -> RpcResult<String> {
-        let deposit_address = address.format_for_deposit();
-        Ok(deposit_address)
+        self.app
+            .resolve_destination(&address)
+            .map_err(custom_err)?
+            .deposit_address
+            .ok_or_else(|| custom_err_msg("no deposit address"))
     }
 
     async fn generate_mnemonic(&self) -> RpcResult<String> {
@@ -671,6 +768,10 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
         self.app.wallet.get_new_xpubkey().map_err(custom_err)
     }
 
+    async fn get_paymail(&self) -> RpcResult<Vec<PaymailMessage>> {
+        self.app.get_paymail().map_err(custom_err)
+    }
+
     async fn get_wallet_addresses(&self) -> RpcResult<Vec<Address>> {
         let addrs = self.app.wallet.get_addresses().map_err(custom_err)?;
         let mut res: Vec<_> = addrs.into_iter().collect();
@@ -708,6 +809,10 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
             .unwrap()
     }
 
+    async fn my_bitnames(&self) -> RpcResult<Vec<MyBitName>> {
+        self.app.my_names().map_err(custom_err)
+    }
+
     async fn my_utxos(&self) -> RpcResult<Vec<PointedOutput<FilledOutput>>> {
         let utxos = self
             .app
@@ -723,46 +828,78 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
     async fn register_bitname(
         &self,
         plain_name: String,
-        bitname_data: Option<MutableBitNameData>,
-    ) -> RpcResult<Txid> {
-        let mut tx = Transaction::default();
-        let bitname_data = Cow::Owned(bitname_data.unwrap_or_default());
-        let spend_height = self
-            .app
-            .node
-            .try_get_tip_height()
-            .map_err(custom_err)?
-            .map_or(0, |height| height + 1);
-        let main_height = self
-            .app
-            .node
-            .try_get_mainchain_tip_height()
-            .map_err(custom_err)?
-            .unwrap_or(0);
-        let () = match self.app.wallet.register_bitname(
-            &mut tx,
-            &plain_name,
-            bitname_data,
-            spend_height,
-            main_height,
-        ) {
-            Ok(()) => (),
-            Err(err) => return Err(custom_err(err)),
-        };
-        let txid = tx.txid();
-        let () = self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
+        payload: Option<PayloadFields>,
+        control: Option<Control>,
+        fee_sats: Option<u64>,
+    ) -> RpcResult<SendResult> {
+        self.app
+            .register_name(
+                &plain_name,
+                payload.unwrap_or_default(),
+                control.unwrap_or_default(),
+                Amount::from_sat(fee_sats.unwrap_or_default()),
+            )
+            .map_err(custom_err)
     }
 
-    async fn reserve_bitname(&self, plain_name: String) -> RpcResult<Txid> {
-        let mut tx = Transaction::default();
-        let () = match self.app.wallet.reserve_bitname(&mut tx, &plain_name) {
-            Ok(()) => (),
-            Err(err) => return Err(custom_err(err)),
-        };
-        let txid = tx.txid();
-        self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
+    async fn reserve_bitname(
+        &self,
+        plain_name: String,
+        fee_sats: Option<u64>,
+    ) -> RpcResult<Txid> {
+        self.app
+            .reserve_name(
+                &plain_name,
+                Amount::from_sat(fee_sats.unwrap_or_default()),
+            )
+            .map_err(custom_err)
+    }
+
+    async fn review_transaction(
+        &self,
+        transaction: PartialTransaction,
+    ) -> RpcResult<TransactionReview> {
+        self.app.review(&transaction).map_err(custom_err)
+    }
+
+    async fn send_paymail(
+        &self,
+        to: NameRef,
+        message: String,
+        value_sats: Option<u64>,
+        fee_sats: u64,
+    ) -> RpcResult<Txid> {
+        let id = self.app.get_name(&to).map_err(custom_err)?;
+        self.app
+            .send_paymail(
+                id,
+                &message,
+                value_sats.map(Amount::from_sat),
+                Amount::from_sat(fee_sats),
+            )
+            .map_err(custom_err)
+    }
+
+    async fn set_bitname_payload(
+        &self,
+        name: NameRef,
+        payload: PayloadFields,
+        second_payload: Option<String>,
+        fee_sats: u64,
+    ) -> RpcResult<SendResult> {
+        let id = self.app.get_name(&name).map_err(custom_err)?;
+        let second_payload = second_payload
+            .map(const_hex::decode)
+            .transpose()
+            .map_err(custom_err)?;
+        self.app
+            .set_payload(
+                id,
+                payload,
+                second_payload.as_deref(),
+                Amount::from_sat(fee_sats),
+            )
+            .map_err(custom_err)
     }
 
     async fn set_seed_from_mnemonic(&self, mnemonic: String) -> RpcResult<()> {
@@ -794,23 +931,52 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
             .map_err(custom_err)
     }
 
+    async fn sign_partial_transaction(
+        &self,
+        transaction: PartialTransaction,
+        broadcast: Option<bool>,
+    ) -> RpcResult<SendResult> {
+        self.app
+            .sign_partial(transaction, broadcast.unwrap_or(true))
+            .map_err(custom_err)
+    }
+
     async fn sign_transaction(
         &self,
-        transaction: plain_bitnames::types::Transaction,
+        transaction: Transaction,
         broadcast: Option<bool>,
-    ) -> RpcResult<plain_bitnames::types::AuthorizedTransaction> {
-        let authorized = self
-            .app
-            .wallet
-            .authorize(rand::rng(), transaction)
+    ) -> RpcResult<SendResult> {
+        self.app
+            .sign_transaction(transaction, &[], broadcast.unwrap_or(false))
+            .map_err(custom_err)
+    }
+
+    async fn spend_bitname_coins(
+        &self,
+        name: NameRef,
+        from_savings: bool,
+        payments: Vec<Payment>,
+        fee_sats: u64,
+        skip_wait: Option<bool>,
+    ) -> RpcResult<SendResult> {
+        let id = self.app.get_name(&name).map_err(custom_err)?;
+        let payments = payments
+            .iter()
+            .map(|payment| {
+                let dest = self.app.resolve_destination(&payment.dest)?;
+                Ok((dest.owner, Amount::from_sat(payment.value_sats)))
+            })
+            .collect::<Result<Vec<_>, crate::app::Error>>()
             .map_err(custom_err)?;
-        if let Some(true) = broadcast {
-            let () = self
-                .app
-                .submit_transaction(&authorized)
-                .map_err(custom_err)?;
-        }
-        Ok(authorized)
+        self.app
+            .spend_name_coins(
+                id,
+                from_savings,
+                &payments,
+                Amount::from_sat(fee_sats),
+                skip_wait.unwrap_or(false),
+            )
+            .map_err(custom_err)
     }
 
     async fn verify_signature(

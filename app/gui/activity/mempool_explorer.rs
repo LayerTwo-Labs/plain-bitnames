@@ -3,7 +3,7 @@ use human_size::{Byte, Kibibyte, Mebibyte, SpecificSize};
 
 use plain_bitnames::types::{GetValue, OutPoint};
 
-use crate::app::App;
+use crate::{app::App, gui::util::show_owner};
 
 #[derive(Default)]
 pub struct MempoolExplorer {
@@ -154,7 +154,7 @@ impl MempoolExplorer {
                             ui,
                             |ui| {
                                 ui.monospace("vout");
-                                ui.monospace("address");
+                                ui.monospace("owner");
                                 ui.monospace("value");
                                 ui.end_row();
                                 for (vout, output) in transaction
@@ -163,11 +163,10 @@ impl MempoolExplorer {
                                     .iter()
                                     .enumerate()
                                 {
-                                    let address =
-                                        &format!("{}", output.address)[0..8];
+                                    let owner = show_owner(&output.owner);
                                     let value = output.get_value();
                                     ui.monospace(format!("{vout}"));
-                                    ui.monospace(address.to_string());
+                                    ui.monospace(owner);
                                     ui.monospace(format!("{value}"));
                                     ui.end_row();
                                 }

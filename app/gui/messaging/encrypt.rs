@@ -1,12 +1,10 @@
-use std::str::FromStr;
-
 use eframe::egui;
 
-use plain_bitnames::types::{bitname_data::XPublicKey, ecies, keys::PublicKey};
+use plain_bitnames::types::{PublicKey, ecies};
 
 use crate::{
     app::App,
-    gui::util::{InnerResponseExt, UiExt, borsh_deserialize_hex},
+    gui::util::{InnerResponseExt, UiExt},
 };
 
 #[derive(Debug)]
@@ -45,26 +43,8 @@ impl EncryptMessage {
         let receiver_input_response =
             ui.add(egui::TextEdit::singleline(&mut self.receiver_input));
         if receiver_input_response.changed() {
-            let receiver_xpubkey: anyhow::Result<XPublicKey> = {
-                if let Ok(bitname) = borsh_deserialize_hex(&self.receiver_input)
-                {
-                    app.node
-                        .get_current_bitname_data(&bitname)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|bitname_data| {
-                            bitname_data.mutable_data.xpubkey.ok_or(
-                                anyhow::anyhow!(
-                                    "No xpubkey exists for this BitName"
-                                ),
-                            )
-                        })
-                } else {
-                    XPublicKey::from_str(&self.receiver_input).map_err(|_| {
-                        anyhow::anyhow!("Failed to parse BitName or XPubkey")
-                    })
-                }
-            };
-            let receiver_pubkey = receiver_xpubkey.map(|xpk| xpk.pubkey);
+            let receiver_pubkey =
+                super::resolve_pubkey(app, &self.receiver_input);
             self.receiver_pubkey = Some(receiver_pubkey);
         }
         let plaintext_response = egui::Panel::left("plaintext message")

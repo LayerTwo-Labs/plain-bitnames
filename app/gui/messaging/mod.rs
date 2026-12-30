@@ -1,4 +1,5 @@
 use eframe::egui;
+use plain_bitnames::types::{PublicKey, XPublicKey, name::NameRef};
 
 use crate::{app::App, gui::util::UiExt};
 
@@ -28,6 +29,22 @@ impl Tab {
     fn from_bool_repr(b: bool) -> Self {
         if b { Self::Decrypt } else { Self::Encrypt }
     }
+}
+
+/// Encryption key of a BitName, or the key itself
+fn resolve_pubkey(app: &App, text: &str) -> anyhow::Result<PublicKey> {
+    let text = text.trim();
+    if let Ok(key) = text.parse::<XPublicKey>() {
+        return Ok(key.pubkey);
+    }
+    if let Ok(key) = text.parse() {
+        return Ok(key);
+    }
+    let name: NameRef = text.parse()?;
+    let id = app.get_name(&name)?;
+    app.detail(id)?.encryption_key.ok_or_else(|| {
+        anyhow::anyhow!("this BitName has no key to encrypt messages to")
+    })
 }
 
 pub struct Messaging {

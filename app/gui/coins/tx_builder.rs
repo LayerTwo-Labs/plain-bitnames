@@ -9,7 +9,7 @@ use super::{
     utxo_creator::UtxoCreator,
     utxo_selector::{UtxoSelector, show_utxo},
 };
-use crate::app::App;
+use crate::{app::App, gui::util::show_owner};
 
 #[derive(Debug, Default)]
 pub struct TxBuilder {
@@ -49,7 +49,11 @@ impl TxBuilder {
             ui.end_row();
             let mut remove = None;
             for (vout, outpoint) in self.base_tx.inputs.iter().enumerate() {
-                let output = &utxos_read[outpoint];
+                // It can be spent or sold in the meantime
+                let Some(output) = utxos_read.get(outpoint) else {
+                    remove = Some(vout);
+                    continue;
+                };
                 if output.get_value() != bitcoin::Amount::ZERO {
                     show_utxo(ui, outpoint, output);
                     if ui.button("remove").clicked() {
@@ -75,14 +79,14 @@ impl TxBuilder {
         egui::Grid::new("outputs").striped(true).show(ui, |ui| {
             let mut remove = None;
             ui.monospace("vout");
-            ui.monospace("address");
+            ui.monospace("owner");
             ui.monospace("value");
             ui.end_row();
             for (vout, output) in self.base_tx.indexed_value_outputs() {
-                let address = &format!("{}", output.address)[0..8];
+                let owner = show_owner(&output.owner);
                 let value = output.get_value();
                 ui.monospace(format!("{vout}"));
-                ui.monospace(address.to_string());
+                ui.monospace(owner);
                 ui.with_layout(
                     egui::Layout::right_to_left(egui::Align::Max),
                     |ui| {

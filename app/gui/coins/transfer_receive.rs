@@ -1,5 +1,5 @@
 use eframe::egui::{self, Button};
-use plain_bitnames::types::Address;
+use plain_bitnames::types::{Address, name::Destination};
 
 use crate::{app::App, gui::util::UiExt};
 
@@ -8,24 +8,21 @@ struct Transfer {
     dest: String,
     amount: String,
     fee: String,
+    err: Option<String>,
 }
 
 fn create_transfer(
     app: &App,
-    dest: Address,
+    dest: &Destination,
     amount: bitcoin::Amount,
     fee: bitcoin::Amount,
 ) -> anyhow::Result<()> {
-    let spend_height = app
-        .node
-        .try_get_tip_height()?
-        .map_or(0, |height| height + 1);
-    let main_height = app.node.try_get_mainchain_tip_height()?.unwrap_or(0);
+    let dest = app.resolve_destination(dest)?;
+    let (spend_height, main_height) = app.next_heights()?;
     let tx = app.wallet.create_transfer(
         spend_height,
         main_height,
-        dest,
-        amount,
+        &[(dest.owner, amount)],
         fee,
         None,
     )?;
@@ -38,8 +35,8 @@ impl Transfer {
         ui.add_sized((250., 10.), |ui: &mut egui::Ui| {
             ui.horizontal(|ui| {
                 let dest_edit = egui::TextEdit::singleline(&mut self.dest)
-                    .hint_text("destination address")
-                    .desired_width(150.);
+                    .hint_text("address, BitName, or name (savings)")
+                    .desired_width(240.);
                 ui.add(dest_edit);
             })
             .response
@@ -64,7 +61,7 @@ impl Transfer {
             })
             .response
         });
-        let dest: Option<Address> = self.dest.parse().ok();
+        let dest: Option<Destination> = self.dest.parse().ok();
         let amount = bitcoin::Amount::from_str_in(
             &self.amount,
             bitcoin::Denomination::Bitcoin,
@@ -85,14 +82,18 @@ impl Transfer {
         {
             if let Err(err) = create_transfer(
                 app.unwrap(),
-                dest.expect("should not happen"),
+                &dest.expect("should not happen"),
                 amount.expect("should not happen"),
                 fee.expect("should not happen"),
             ) {
                 tracing::error!("{err:#}");
+                self.err = Some(format!("{err:#}"));
             } else {
                 *self = Self::default();
             }
+        }
+        if let Some(err) = &self.err {
+            ui.colored_label(ui.visuals().error_fg_color, err);
         }
     }
 }

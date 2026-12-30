@@ -1,7 +1,7 @@
 use std::borrow::Borrow;
 
-use borsh::BorshDeserialize;
 use eframe::egui::{self, Color32, InnerResponse, Response, Ui};
+use plain_bitnames::types::{CoinOwner, CoinVersion};
 
 /// Bitcoin Orange Color
 pub const BITCOIN_ORANGE: Color32 = Color32::from_rgb(0xf7, 0x93, 0x1a);
@@ -20,6 +20,20 @@ pub fn show_btc_amount(amount: bitcoin::Amount) -> String {
         "{BTC_UNICODE}{}",
         amount.to_string_in(bitcoin::Denomination::Bitcoin)
     )
+}
+
+/// Show who has a coin, in a short form
+pub fn show_owner(owner: &CoinOwner) -> String {
+    match owner {
+        CoinOwner::Address(address) => address.to_string()[0..8].to_owned(),
+        CoinOwner::Name { id, version } => match version {
+            CoinVersion::Spending => id.to_string(),
+            CoinVersion::Savings => format!("{id} (savings)"),
+            CoinVersion::WithdrawalWaiting { .. } => {
+                format!("{id} (leaving savings)")
+            }
+        },
+    }
 }
 
 /// iOS-style toggle switch
@@ -141,16 +155,5 @@ impl UiExt for Ui {
 
     fn toggle_switch(&mut self, on: &mut bool) -> Response {
         toggle_ui(self, on)
-    }
-}
-
-pub fn borsh_deserialize_hex<T>(hex: impl AsRef<[u8]>) -> anyhow::Result<T>
-where
-    T: BorshDeserialize,
-{
-    match const_hex::decode(hex) {
-        Ok(bytes) => borsh::BorshDeserialize::try_from_slice(&bytes)
-            .map_err(anyhow::Error::new),
-        Err(err) => Err(anyhow::Error::new(err)),
     }
 }

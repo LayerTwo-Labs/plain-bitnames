@@ -12,6 +12,7 @@ mod app;
 mod cli;
 mod gui;
 mod line_buffer;
+mod names;
 mod path_prefix;
 mod rpc_server;
 mod util;
@@ -223,6 +224,7 @@ fn main() -> anyhow::Result<()> {
         net_addr: config.net_addr,
         network: config.network,
         network_magic_override: config.network_magic_override,
+        node_level: config.node_level,
         server_names: config.server_names,
         wallet_dir: config.wallet_dir,
         #[cfg(feature = "zmq")]

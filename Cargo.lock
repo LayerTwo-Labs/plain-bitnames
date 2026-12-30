@@ -4883,8 +4883,6 @@ dependencies = [
  "anyhow",
  "bincode",
  "bitcoin",
- "blake3",
- "borsh",
  "clap",
  "const-hex",
  "dirs",
@@ -4894,7 +4892,6 @@ dependencies = [
  "futures",
  "http",
  "human-size",
- "itertools",
  "jsonrpsee",
  "mimalloc",
  "parking_lot 0.12.5",
@@ -4904,6 +4901,7 @@ dependencies = [
  "poll-promise",
  "rand 0.10.1",
  "serde",
+ "serde_json",
  "shlex",
  "strum 0.28.0",
  "thiserror 2.0.19",
@@ -4928,7 +4926,6 @@ version = "0.22.0"
 dependencies = [
  "anyhow",
  "bitcoin",
- "blake3",
  "clap",
  "const-hex",
  "http",
@@ -4937,7 +4934,6 @@ dependencies = [
  "plain_bitnames_types",
  "serde",
  "serde_json",
- "serde_json_canonicalizer",
  "serde_path_to_error",
  "tokio",
  "tracing",
@@ -6015,12 +6011,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a50f4cf475b65d88e057964e0e9bb1f0aa9bbb2036dc65c64596b42932536984"
 
 [[package]]
-name = "ryu-js"
-version = "1.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd29631678d6fb0903b69223673e122c32e9ae559d0960a38d574695ebc0ea15"
-
-[[package]]
 name = "saa"
 version = "5.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6191,17 +6181,6 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
-]
-
-[[package]]
-name = "serde_json_canonicalizer"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f777f77aeef456e47e75c2a4b16804b15395be5b344e2094a54965143ef1c31"
-dependencies = [
- "ryu-js",
- "serde",
- "serde_json",
 ]
 
 [[package]]

@@ -1,23 +1,23 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    ops::Range,
     path::PathBuf,
     sync::Arc,
 };
 
-use fallible_iterator::{FallibleIterator as _, IteratorExt as _};
+use fallible_iterator::FallibleIterator as _;
 use futures::StreamExt as _;
 use parking_lot::RwLock;
 use plain_bitnames::{
     miner::{self, Miner},
-    node::{self, FatalErrorTx, Node},
-    state,
+    node::{self, FatalErrorTx},
+    payloads::NodeLevel,
+    state::{self, OwnerSet},
     types::{
-        self, Address, AmountOverflowError, AuthorizedTransaction,
-        BitcoinOutputContent, Body, Coinbase, FilledOutput, FilledTransaction,
-        GetValue, InPoint, OutPoint, Transaction,
-        hashes::BitName,
+        self, AmountOverflowError, AuthorizedTransaction, BitcoinOutputContent,
+        Body, CoinOwner, Coinbase, FilledOutput, FilledTransaction, OutPoint,
+        Transaction, Txid,
+        name::{NameRef, PayloadError, PlainNameError},
         proto::mainchain::{
             self,
             generated::{
@@ -28,8 +28,9 @@ use plain_bitnames::{
             },
         },
     },
-    wallet::{self, Wallet},
+    wallet::{self, NameRole, Wallet},
 };
+use plain_bitnames_app_rpc_api::names::{NameLabel, SendResult};
 use tokio::{spawn, sync::RwLock as TokioRwLock, task::JoinHandle};
 use tokio_util::task::LocalPoolHandle;
 use tonic_health::{
@@ -45,6 +46,10 @@ pub enum Error {
     ComputeMerkleRoot(#[from] plain_bitnames::types::ComputeMerkleRootError),
     #[error("CUSF mainchain proto error")]
     CusfMainchain(#[from] plain_bitnames::types::proto::Error),
+    #[error("failed to compute the fee")]
+    ComputeFee(#[from] plain_bitnames::types::ComputeFeeError),
+    #[error("failed to encrypt: {0}")]
+    Encrypt(String),
     #[error("io error")]
     Io(#[from] std::io::Error),
     #[error("Invalid mainchain gRPC TLS config")]
@@ -55,6 +60,39 @@ pub enum Error {
     Node(#[source] Box<node::Error>),
     #[error("No CUSF mainchain wallet client")]
     NoCusfMainchainWalletClient,
+    #[error("BitName `{0}` is already taken")]
+    NameTaken(String),
+    #[error("other wallets have to sign this transaction too: {0}")]
+    NeedsSignatures(String),
+    #[error("{0} has no key to encrypt messages to")]
+    NoEncryptionKey(NameLabel),
+    #[error("{name} only has {available} that it can spend like this")]
+    NotEnoughNameFunds {
+        name: NameLabel,
+        available: bitcoin::Amount,
+    },
+    #[error("{0} isn't Unlocked, so it can't be sold")]
+    NotForSale(NameLabel),
+    #[error("nobody to pay")]
+    NoPayments,
+    #[error("BitName `{0}` doesn't exist")]
+    NoSuchName(NameRef),
+    #[error("there is no such withdrawal from savings")]
+    NoWaitingWithdrawal,
+    #[error("the payload is invalid")]
+    Payload(#[from] PayloadError),
+    #[error(
+        "this node doesn't have the payload of {0} yet, and is asking other \
+         nodes for it. Please try again soon."
+    )]
+    PayloadMissing(NameLabel),
+    #[error(
+        "the price can't go to the BitName that is sold, because the buyer \
+         would get it"
+    )]
+    PaysSoldName,
+    #[error("invalid name")]
+    PlainName(#[from] PlainNameError),
     #[error("Failed to request mainchain ancestor info for {block_hash}")]
     RequestMainchainAncestorInfos { block_hash: bitcoin::BlockHash },
     #[error("Unable to verify existence of CUSF mainchain service(s) at {url}")]
@@ -72,13 +110,31 @@ impl From<node::Error> for Error {
     }
 }
 
-fn update_wallet(
-    node: &Node<MainchainTransport>,
-    wallet: &Wallet,
-) -> Result<(), Error> {
+fn sync_names(node: &Node, wallet: &Wallet) -> Result<(), Error> {
+    let last_tip = wallet.name_scan()?.map(|scan| scan.tip);
+    if last_tip.is_some() && last_tip == node.try_get_tip()? {
+        return Ok(());
+    }
+    node.with_changed_names(last_tip, |names, tip, changed| {
+        wallet.sync_names(names, tip, changed)
+    })?
+    .transpose()?;
+    Ok(())
+}
+
+fn update_wallet(node: &Node, wallet: &Wallet) -> Result<(), Error> {
     tracing::trace!("starting wallet update");
-    let addresses = wallet.get_addresses()?;
-    let utxos = node.get_utxos_by_addresses(&addresses)?;
+    sync_names(node, wallet)?;
+    let owners = OwnerSet {
+        addresses: wallet.get_addresses()?,
+        names: wallet
+            .names()?
+            .into_iter()
+            .filter(|(_, role)| *role == NameRole::Owner)
+            .map(|(id, _)| id)
+            .collect(),
+    };
+    let utxos = node.get_utxos_by_owners(&owners)?;
     let mut coinbase_heights = HashMap::new();
     let mut deposit_main_heights = HashMap::new();
     let mut reservation_heights = HashMap::new();
@@ -112,16 +168,14 @@ fn update_wallet(
             if let Some((reservation_txid, _)) = output.reservation_data() {
                 let heights = node
                     .state()
-                    .bitnames()
-                    .try_get_reservation_heights(&rotxn, reservation_txid)
-                    .map_err(|err| node::Error::from(state::Error::from(err)))?
-                    .ok_or_else(|| {
-                        node::Error::from(state::Error::from(
-                            state::error::BitName::MissingReservation {
-                                txid: *reservation_txid,
-                            },
-                        ))
-                    })?;
+                    .names()
+                    .view(&rotxn)
+                    .reservation(reservation_txid)
+                    .map_err(node::Error::from)?;
+                let Some(heights) = heights else {
+                    // Expired
+                    continue;
+                };
                 reservation_heights.insert(*reservation_txid, heights);
             }
         }
@@ -135,10 +189,11 @@ fn update_wallet(
         .collect();
     let spent_outpoints: HashSet<_> =
         spent.iter().map(|(outpoint, _)| *outpoint).collect();
-    let pruned_reservations: Vec<_> = wallet_utxos
+    // Reservations expire, and BitNames can change hands with their coins
+    let pruned: Vec<_> = wallet_utxos
         .iter()
         .filter(|(outpoint, output)| {
-            output.is_reservation()
+            (output.is_reservation() || output.owner.name().is_some())
                 && !utxos.contains_key(outpoint)
                 && !spent_outpoints.contains(outpoint)
         })
@@ -151,14 +206,22 @@ fn update_wallet(
         &utxos,
     )?;
     wallet.spend_utxos(&spent)?;
-    wallet.prune_utxos(&pruned_reservations)?;
+    wallet.prune_utxos(&pruned)?;
+    let in_mempool = node
+        .get_all_transactions()?
+        .into_iter()
+        .flat_map(|tx| {
+            tx.transaction.inputs.iter().copied().collect::<Vec<_>>()
+        })
+        .collect();
+    wallet.set_spent_in_mempool(in_mempool);
     tracing::debug!("finished wallet update");
     Ok(())
 }
 
 /// Update utxos & wallet
 fn update(
-    node: &Node<MainchainTransport>,
+    node: &Node,
     utxos: &mut HashMap<OutPoint, FilledOutput>,
     wallet: &Wallet,
 ) -> Result<(), Error> {
@@ -195,6 +258,8 @@ pub struct Config {
     pub mnemonic_seed_phrase_path: Option<PathBuf>,
     pub net_addr: SocketAddr,
     pub network: plain_bitnames::types::Network,
+    /// Which tables to keep. `None` keeps the level from the last run.
+    pub node_level: Option<NodeLevel>,
     pub network_magic_override:
         Option<plain_bitnames::net::peer_message::MagicBytes>,
     pub server_names: HashSet<String>,
@@ -207,9 +272,11 @@ pub struct Config {
 pub type MainchainTransport =
     crate::path_prefix::PathPrefix<tonic::transport::Channel>;
 
+pub type Node = node::Node<MainchainTransport>;
+
 #[derive(Clone)]
 pub struct App {
-    pub node: Arc<Node<MainchainTransport>>,
+    pub node: Arc<Node>,
     pub wallet: Wallet,
     pub miner: Option<Arc<TokioRwLock<Miner<MainchainTransport>>>>,
     pub utxos: Arc<RwLock<HashMap<OutPoint, FilledOutput>>>,
@@ -220,19 +287,25 @@ pub struct App {
 
 impl App {
     async fn task(
-        node: Arc<Node<MainchainTransport>>,
+        node: Arc<Node>,
         utxos: Arc<RwLock<HashMap<OutPoint, FilledOutput>>>,
         wallet: Wallet,
     ) -> Result<(), Error> {
         let mut state_changes = node.watch_state();
+        let mut sent = HashSet::new();
         while let Some(()) = state_changes.next().await {
             let () = update(&node, &mut utxos.write(), &wallet)?;
+            if let Err(err) =
+                crate::names::publish_own_names(&node, &wallet, &mut sent)
+            {
+                tracing::warn!("failed to publish BitNames: {err}");
+            }
         }
         Ok(())
     }
 
     fn spawn_task(
-        node: Arc<Node<MainchainTransport>>,
+        node: Arc<Node>,
         utxos: Arc<RwLock<HashMap<OutPoint, FilledOutput>>>,
         wallet: Wallet,
         fatal_error_tx: FatalErrorTx,
@@ -444,6 +517,7 @@ impl App {
                 datadir: config.datadir,
                 magic_bytes_override: config.network_magic_override,
                 network: config.network,
+                node_level: config.node_level,
                 server_names: config.server_names,
                 #[cfg(feature = "zmq")]
                 zmq_addr: config.zmq_addr,
@@ -485,7 +559,7 @@ impl App {
     }
 
     /// Update utxos & wallet
-    fn update(&self) -> Result<(), Error> {
+    pub fn update(&self) -> Result<(), Error> {
         update(self.node.as_ref(), &mut self.utxos.write(), &self.wallet)
     }
 
@@ -498,9 +572,26 @@ impl App {
         Ok(())
     }
 
-    pub fn sign_and_send(&self, tx: Transaction) -> Result<(), Error> {
-        let authorized_transaction = self.wallet.authorize(rand::rng(), tx)?;
-        self.submit_transaction(&authorized_transaction)
+    /// Sign a transaction that only this wallet has to sign, and send it
+    pub fn sign_and_send(&self, tx: Transaction) -> Result<Txid, Error> {
+        match self.sign_transaction(tx, &[], true)? {
+            SendResult::Sent { txid } => Ok(txid),
+            SendResult::Signed { transaction } => {
+                Ok(transaction.transaction.txid())
+            }
+            SendResult::NeedsSignatures {
+                missing,
+                missing_addresses,
+                transaction: _,
+            } => {
+                let missing: Vec<_> = missing
+                    .iter()
+                    .map(ToString::to_string)
+                    .chain(missing_addresses.iter().map(ToString::to_string))
+                    .collect();
+                Err(Error::NeedsSignatures(missing.join(", ")))
+            }
+        }
     }
 
     pub async fn get_new_main_address(
@@ -526,156 +617,6 @@ impl App {
         &self,
     ) -> Result<bitcoin::Address<bitcoin::address::NetworkChecked>, Error> {
         self.runtime.block_on(self.get_new_main_address())
-    }
-
-    /** Get all paymail.
-     *  If `inbox_whitelist` is `Some`,
-     * only the specified bitnames will be used as inboxes. */
-    pub fn get_paymail(
-        &self,
-        inbox_whitelist: Option<&HashSet<BitName>>,
-    ) -> Result<HashMap<OutPoint, FilledOutput>, Error> {
-        let mut utxos = self.wallet.get_utxos()?;
-        let mut bitname_utxos = self.wallet.get_bitnames()?;
-        let mut bitname_stxos = self.wallet.get_spent_bitnames()?;
-        if let Some(inbox_whitelist) = inbox_whitelist {
-            bitname_utxos.retain(|_, output| {
-                let Some(bitname) = output.bitname() else {
-                    return false;
-                };
-                inbox_whitelist.contains(bitname)
-            });
-            bitname_stxos.retain(|_, output| {
-                let Some(bitname) = output.output.bitname() else {
-                    return false;
-                };
-                inbox_whitelist.contains(bitname)
-            })
-        };
-        let Some(tip) = self.node.try_get_tip()? else {
-            return Ok(HashMap::new());
-        };
-        let outpoints_to_block_heights: HashMap<_, _> = utxos
-            .iter()
-            .map(|(&outpoint, _)| outpoint)
-            .chain(bitname_stxos.iter().map(|(&outpoint, _)| outpoint))
-            .filter_map(|outpoint| match outpoint {
-                OutPoint::Regular { txid, vout: _ } => Some((outpoint, txid)),
-                _ => None,
-            })
-            .map(|(outpoint, txid)| {
-                let inclusions = self.node.get_tx_inclusions(txid)?;
-                let Some(block_hash) = inclusions
-                    .into_keys()
-                    .map(Ok)
-                    .transpose_into_fallible()
-                    .find(|block_hash| {
-                        self.node.is_descendant(*block_hash, tip)
-                    })?
-                else {
-                    return Ok((outpoint, None));
-                };
-                let height = self.node.get_height(block_hash)?;
-                Ok((outpoint, Some(height)))
-            })
-            .collect::<Result<_, node::Error>>()?;
-        let inpoints_to_block_heights: HashMap<_, _> = bitname_stxos
-            .values()
-            .map(|spent_output| {
-                let txid = match spent_output.inpoint {
-                    InPoint::Regular { txid, vin: _ }
-                    | InPoint::BatchIcann { txid } => txid,
-                    InPoint::Withdrawal { .. } => panic!(
-                        "Impossible: bitname inpoint cannot refer to withdrawal"
-                    ),
-                };
-                let inclusions = self.node.get_tx_inclusions(txid)?;
-                let Some(block_hash) = inclusions
-                    .into_keys()
-                    .map(Ok)
-                    .transpose_into_fallible()
-                    .find(|block_hash| {
-                        self.node.is_descendant(*block_hash, tip)
-                    })?
-                else {
-                    return Ok((spent_output.inpoint, None));
-                };
-                let height = self.node.get_height(block_hash)?;
-                Ok((spent_output.inpoint, Some(height)))
-            })
-            .collect::<Result<_, node::Error>>()?;
-        /* associate to each address, a set of pairs of bitname data and
-        ownership period for the bitname. */
-        let mut addrs_to_bitnames_ownership: HashMap<_, HashSet<_>> =
-            HashMap::new();
-        // populate with owned bitnames
-        for (outpoint, output) in bitname_utxos {
-            let Some(bitname) = output.bitname() else {
-                continue;
-            };
-            let bitname_data = self.node.get_current_bitname_data(bitname)?;
-            let Some(height) = outpoints_to_block_heights[&outpoint] else {
-                continue;
-            };
-            let owned = Range {
-                start: height,
-                end: u32::MAX,
-            };
-            addrs_to_bitnames_ownership
-                .entry(output.address)
-                .or_default()
-                .insert((bitname_data, owned));
-        }
-        // populate with spent bitnames
-        for (outpoint, output) in bitname_stxos {
-            let Some(bitname) = output.output.bitname() else {
-                continue;
-            };
-            let Some(acquired_height) = outpoints_to_block_heights[&outpoint]
-            else {
-                continue;
-            };
-            let spent_height = inpoints_to_block_heights[&output.inpoint];
-            let bitname_data = self
-                .node
-                .get_bitname_data_at_block_height(bitname, acquired_height)?;
-            let owned = Range {
-                start: acquired_height,
-                end: spent_height.unwrap_or(u32::MAX),
-            };
-            addrs_to_bitnames_ownership
-                .entry(output.output.address)
-                .or_default()
-                .insert((bitname_data, owned));
-        }
-        // retain if memo exists, and output value >= paymail fee
-        utxos.retain(|outpoint, output| {
-            if output.memo.is_empty() {
-                return false;
-            }
-            let Some(bitname_data_ownership) =
-                addrs_to_bitnames_ownership.get(&output.address)
-            else {
-                return false;
-            };
-            let Some(height) = outpoints_to_block_heights[outpoint] else {
-                return false;
-            };
-            let min_fee = bitname_data_ownership
-                .iter()
-                .filter_map(|(bitname_data, ownership)| {
-                    if !ownership.contains(&height) {
-                        return None;
-                    };
-                    bitname_data.mutable_data.paymail_fee_sats
-                })
-                .min();
-            let Some(min_fee) = min_fee else {
-                return false;
-            };
-            output.get_value().to_sat() >= min_fee
-        });
-        Ok(utxos)
     }
 
     const EMPTY_BLOCK_BMM_BRIBE: bitcoin::Amount =
@@ -774,32 +715,22 @@ impl App {
                     outputs: outputs.into(),
                 }
             };
-            let mut authorizations = {
-                let capacity =
-                    txs.iter().map(|tx| tx.authorizations.len()).sum();
-                Vec::with_capacity(capacity)
-            };
             let mut filled_txs = Vec::with_capacity(txs.len());
+            let mut authorized_txs = Vec::with_capacity(txs.len());
             for tx in txs {
-                let AuthorizedTransaction {
-                    transaction,
-                    authorizations: tx_authorizations,
-                } = tx;
-                authorizations.extend(tx_authorizations);
-                filled_txs.push(transaction);
+                authorized_txs.push(AuthorizedTransaction {
+                    transaction: tx.transaction.transaction.clone(),
+                    authorizations: tx.authorizations,
+                    name_signatures: tx.name_signatures,
+                });
+                filled_txs.push(tx.transaction);
             }
+            let body = Body::new(authorized_txs, coinbase);
             let merkle_root = Body::compute_merkle_root(
-                &coinbase,
+                &body.coinbase,
                 &filled_txs,
-                &authorizations,
+                &body.witnesses,
             )?;
-            let transactions =
-                filled_txs.into_iter().map(|tx| tx.transaction).collect();
-            let body = Body {
-                coinbase,
-                transactions,
-                authorizations,
-            };
             let header = types::Header {
                 merkle_root,
                 prev_side_hash,
@@ -814,18 +745,12 @@ impl App {
             });
             (bribe, header, body, tx_fees)
         } else {
-            let coinbase = Coinbase::default();
-            let authorizations = Vec::new();
+            let body = Body::new(Vec::new(), Coinbase::default());
             let merkle_root = Body::compute_merkle_root::<FilledTransaction>(
-                &coinbase,
+                &body.coinbase,
                 &[],
-                &authorizations,
+                &body.witnesses,
             )?;
-            let body = Body {
-                coinbase,
-                transactions: Vec::new(),
-                authorizations,
-            };
             let header = types::Header {
                 merkle_root,
                 prev_side_hash,
@@ -927,13 +852,15 @@ impl App {
 
     pub async fn deposit(
         &self,
-        address: Address,
+        owner: CoinOwner,
         amount: bitcoin::Amount,
         fee: bitcoin::Amount,
     ) -> Result<bitcoin::Txid, Error> {
         let Some(miner) = self.miner.as_ref() else {
             return Err(Error::NoCusfMainchainWalletClient);
         };
+        // Coins that wait to be withdrawn can't be deposited
+        let address = owner.as_base58().ok_or(Error::NoWaitingWithdrawal)?;
         let mut miner_write = miner.write().await;
         let txid = miner_write
             .cusf_mainchain_wallet
@@ -945,11 +872,11 @@ impl App {
 
     pub fn deposit_blocking(
         &self,
-        address: Address,
+        owner: CoinOwner,
         amount: bitcoin::Amount,
         fee: bitcoin::Amount,
     ) -> Result<bitcoin::Txid, Error> {
-        self.runtime.block_on(self.deposit(address, amount, fee))
+        self.runtime.block_on(self.deposit(owner, amount, fee))
     }
 }
 

@@ -1,107 +1,72 @@
 use eframe::egui;
-
 use plain_bitnames::types::OutPoint;
+use plain_bitnames_app_rpc_api::names::PaymailMessage;
 
-use crate::{app::App, gui::util::UiExt};
+use crate::{
+    app::App,
+    gui::{
+        bitnames::Cached,
+        util::{UiExt, show_btc_amount},
+    },
+};
 
-use super::settings::Settings;
-
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Inbox {
-    selected: Option<(OutPoint, Vec<u8>)>,
+    messages: Cached<Vec<PaymailMessage>>,
+    selected: Option<OutPoint>,
 }
 
 impl Inbox {
-    fn show_error(ui: &mut egui::Ui, error: &anyhow::Error) {
-        ui.horizontal_wrapped(|ui| {
-            ui.monospace("Error: ");
-            ui.code(format!("{error}"));
-        });
-    }
-
-    fn show_paymail(ui: &mut egui::Ui, outpoint: &OutPoint, memo: &Vec<u8>) {
-        let (kind, hash, vout) = match outpoint {
-            OutPoint::Regular { txid, vout } => {
-                ("regular", format!("{txid}"), *vout)
-            }
-            OutPoint::Deposit(outpoint) => {
-                ("deposit", format!("{}", outpoint.txid), outpoint.vout)
-            }
-            OutPoint::Coinbase { txid, vout } => {
-                ("coinbase", format!("{txid}"), *vout)
-            }
-            OutPoint::UnsuccessfulWithdrawal { m6id, vout, .. } => {
-                ("unsuccessful withdrawal", format!("{m6id}"), *vout)
+    pub fn show(&mut self, app: Option<&App>, ui: &mut egui::Ui) {
+        let Some(app) = app else {
+            return;
+        };
+        let messages = match self.messages.get(|| app.get_paymail()) {
+            Ok(messages) => messages,
+            Err(err) => {
+                ui.monospace_selectable_multiline(err);
+                return;
             }
         };
-        let hash = &hash[0..8];
-        ui.monospace(kind.to_string());
-        ui.monospace(format!("{hash}:{vout}",));
-        ui.monospace(const_hex::encode(memo));
-    }
-
-    fn show_inbox(
-        &mut self,
-        app: Option<&App>,
-        settings: &Settings,
-        ui: &mut egui::Ui,
-    ) -> Result<(), anyhow::Error> {
-        let paymail = app
-            .map(|app| app.get_paymail(Some(&settings.bitname_inboxes)))
-            .transpose()?
-            .unwrap_or_default();
-        let mut paymail: Vec<_> = paymail.iter().collect();
-        // FIXME: sort by block/index
-        paymail.sort_by_key(|(outpoint, _)| format!("{outpoint}"));
-        egui::Grid::new("Inbox").striped(true).show(ui, |ui| {
-            ui.monospace("outpoint");
-            ui.monospace("memo");
-            ui.end_row();
-            let mut rows: Vec<(OutPoint, Vec<u8>, egui::Response)> = Vec::new();
-            paymail.into_iter().for_each(|(outpoint, output)| {
-                let row_response = ui
-                    .horizontal(|ui| {
-                        Self::show_paymail(ui, outpoint, &output.memo)
-                    })
-                    .response;
-                rows.push((*outpoint, output.memo.clone(), row_response));
-                ui.end_row();
-            });
-            for (outpoint, memo, resp) in rows {
-                if resp.clicked() {
-                    self.selected = Some((outpoint, memo));
-                    break;
-                }
+        egui::Panel::left("Inbox").show(ui, |ui| {
+            if messages.is_empty() {
+                ui.label("No messages yet");
             }
-        });
-        Ok(())
-    }
-
-    fn show_selected(
-        ui: &mut egui::Ui,
-        (outpoint, memo): &(OutPoint, Vec<u8>),
-    ) {
-        ui.heading(outpoint.to_string());
-        ui.separator();
-        ui.monospace_selectable_multiline(const_hex::encode(memo));
-    }
-
-    pub fn show(
-        &mut self,
-        app: Option<&App>,
-        settings: &Settings,
-        ui: &mut egui::Ui,
-    ) {
-        egui::Panel::left("Inbox")
-            //.exact_width(250.)
-            .show(ui, |ui| {
-                let () = self
-                    .show_inbox(app, settings, ui)
-                    .unwrap_or_else(|err| Self::show_error(ui, &err));
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for message in messages {
+                    let height = match message.height {
+                        Some(height) => format!("block {height}"),
+                        None => "deposit".to_owned(),
+                    };
+                    let text = format!("To {}, {height}", message.to);
+                    ui.selectable_value(
+                        &mut self.selected,
+                        Some(message.outpoint),
+                        text,
+                    );
+                }
             });
-        if let Some(selected) = &self.selected {
+        });
+        let selected = messages
+            .iter()
+            .find(|message| Some(message.outpoint) == self.selected);
+        if let Some(message) = selected {
             egui::CentralPanel::default().show(ui, |ui| {
-                let () = Self::show_selected(ui, selected);
+                ui.heading(format!("To {}", message.to));
+                let value = bitcoin::Amount::from_sat(message.value_sats);
+                ui.label(format!("With {}", show_btc_amount(value)));
+                ui.separator();
+                match &message.message {
+                    Some(text) => {
+                        ui.monospace_selectable_multiline(text.as_str());
+                    }
+                    None => {
+                        ui.label("This wallet can't decrypt the message:");
+                        ui.monospace_selectable_multiline(
+                            message.memo.as_str(),
+                        );
+                    }
+                }
             });
         }
     }

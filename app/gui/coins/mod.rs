@@ -3,14 +3,12 @@ use strum::{EnumIter, IntoEnumIterator};
 
 use crate::app::App;
 
-mod my_bitnames;
 mod transfer_receive;
 mod tx_builder;
-pub(super) mod tx_creator;
+mod tx_creator;
 mod utxo_creator;
 mod utxo_selector;
 
-use my_bitnames::MyBitnames;
 use transfer_receive::TransferReceive;
 use tx_builder::TxBuilder;
 
@@ -21,12 +19,9 @@ enum Tab {
     TransferReceive,
     #[strum(to_string = "Transaction Builder")]
     TransactionBuilder,
-    #[strum(to_string = "My BitNames")]
-    MyBitnames,
 }
 
 pub struct Coins {
-    my_bitnames: MyBitnames,
     tab: Tab,
     transfer_receive: TransferReceive,
     tx_builder: TxBuilder,
@@ -35,7 +30,6 @@ pub struct Coins {
 impl Coins {
     pub fn new(app: Option<&App>) -> Self {
         Self {
-            my_bitnames: MyBitnames,
             tab: Tab::default(),
             transfer_receive: TransferReceive::new(app),
             tx_builder: TxBuilder::default(),
@@ -61,9 +55,6 @@ impl Coins {
             }
             Tab::TransactionBuilder => {
                 let () = self.tx_builder.show(app, ui).unwrap();
-            }
-            Tab::MyBitnames => {
-                self.my_bitnames.show(app, ui);
             }
         });
         Ok(())

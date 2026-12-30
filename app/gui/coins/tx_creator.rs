@@ -1,46 +1,13 @@
-use std::{
-    borrow::Cow,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
-    str::FromStr,
-};
+use eframe::egui;
 
-use const_hex::FromHex;
-use eframe::egui::{self, Response};
-
-use plain_bitnames::types::{
-    Hash, MutableBitNameData, Transaction, Txid, bitname_data::XPublicKey,
-};
+use plain_bitnames::types::{Transaction, Txid};
 
 use crate::{app::App, gui::util::InnerResponseExt};
-
-// struct representing the outcome of trying to set an Option<T> from a String
-// Err represents unset, Ok(None) represents bad value
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrySetOption<T>(Result<Option<T>, String>);
-
-// try to set BitName Data
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TrySetBitNameData {
-    /// commitment to arbitrary data
-    pub commitment: TrySetOption<Hash>,
-    /// optional ipv4 addr
-    pub socket_addr_v4: TrySetOption<SocketAddrV4>,
-    /// optional ipv6 addr
-    pub socket_addr_v6: TrySetOption<SocketAddrV6>,
-    /// paymail fee in sats
-    pub paymail_fee_sats: TrySetOption<u64>,
-    /// optional extended pubkey
-    pub xpubkey: TrySetOption<XPublicKey>,
-}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum TxType {
     #[default]
     Regular,
-    BitNameRegistration {
-        plaintext_name: String,
-        bitname_data: Box<TrySetBitNameData>,
-    },
     BitNameReservation {
         plaintext_name: String,
     },
@@ -56,51 +23,10 @@ pub struct TxCreator {
     final_tx: Option<anyhow::Result<Transaction>>,
 }
 
-impl<T> std::default::Default for TrySetOption<T> {
-    fn default() -> Self {
-        Self(Ok(None))
-    }
-}
-
-impl TryFrom<TrySetBitNameData> for MutableBitNameData {
-    type Error = String;
-
-    fn try_from(try_set: TrySetBitNameData) -> Result<Self, Self::Error> {
-        let commitment = try_set
-            .commitment
-            .0
-            .map_err(|err| format!("Cannot parse commitment: \"{err}\""))?;
-        let socket_addr_v4 = try_set
-            .socket_addr_v4
-            .0
-            .map_err(|err| format!("Cannot parse ipv4 address: \"{err}\""))?;
-        let socket_addr_v6 = try_set
-            .socket_addr_v6
-            .0
-            .map_err(|err| format!("Cannot parse ipv6 address: \"{err}\""))?;
-        let paymail_fee_sats = try_set
-            .paymail_fee_sats
-            .0
-            .map_err(|err| format!("Cannot parse paymail fee: \"{err}\""))?;
-
-        let xpubkey = try_set.xpubkey.0.map_err(|err| {
-            format!("Cannot parse extended pubkey: \"{err}\"")
-        })?;
-        Ok(MutableBitNameData {
-            commitment,
-            socket_addr_v4,
-            socket_addr_v6,
-            paymail_fee_sats,
-            xpubkey,
-        })
-    }
-}
-
 impl std::fmt::Display for TxType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Regular => write!(f, "regular"),
-            Self::BitNameRegistration { .. } => write!(f, "register bitname"),
             Self::BitNameReservation { .. } => write!(f, "reserve bitname"),
         }
     }
@@ -115,163 +41,11 @@ impl TxCreator {
     ) -> anyhow::Result<Transaction> {
         match &self.tx_type {
             TxType::Regular => Ok(tx),
-            TxType::BitNameRegistration {
-                plaintext_name,
-                bitname_data,
-            } => {
-                let bitname_data: MutableBitNameData = (bitname_data.as_ref())
-                    .clone()
-                    .try_into()
-                    .map_err(|err| anyhow::anyhow!("{err}"))?;
-                let spend_height = app
-                    .node
-                    .try_get_tip_height()?
-                    .map_or(0, |height| height + 1);
-                let main_height =
-                    app.node.try_get_mainchain_tip_height()?.unwrap_or(0);
-                let () = app.wallet.register_bitname(
-                    &mut tx,
-                    plaintext_name,
-                    Cow::Borrowed(&bitname_data),
-                    spend_height,
-                    main_height,
-                )?;
-                Ok(tx)
-            }
             TxType::BitNameReservation { plaintext_name } => {
                 let () = app.wallet.reserve_bitname(&mut tx, plaintext_name)?;
                 Ok(tx)
             }
         }
-    }
-
-    // show setter for a single optional field, with default value
-    fn show_option_field_default<T, ToStr, TryFromStr, TryFromStrErr>(
-        ui: &mut egui::Ui,
-        name: &str,
-        default: T,
-        try_set: &mut TrySetOption<T>,
-        try_from_str: TryFromStr,
-        to_str: ToStr,
-    ) -> Response
-    where
-        T: PartialEq,
-        TryFromStr: Fn(String) -> Result<T, TryFromStrErr>,
-        TryFromStrErr: std::error::Error,
-        ToStr: Fn(&T) -> String,
-    {
-        let option_dropdown = egui::ComboBox::from_id_salt(name)
-            .selected_text(if let Ok(None) = try_set.0 {
-                "do not set"
-            } else {
-                "set"
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    try_set,
-                    TrySetOption(Ok(Some(default))),
-                    "set",
-                ) | ui.selectable_value(
-                    try_set,
-                    TrySetOption(Ok(None)),
-                    "do not set",
-                )
-            });
-        match try_set.0 {
-            Ok(None) => option_dropdown.join(),
-            Err(ref mut bad_value) => {
-                let text_edit = ui.add(egui::TextEdit::singleline(bad_value));
-                if text_edit.changed()
-                    && let Ok(value) = try_from_str(bad_value.clone())
-                {
-                    try_set.0 = Ok(Some(value));
-                }
-                option_dropdown.join() | text_edit
-            }
-            Ok(Some(ref mut value)) => {
-                let mut text_buffer = to_str(value);
-                let text_edit =
-                    ui.add(egui::TextEdit::singleline(&mut text_buffer));
-                if text_edit.changed() {
-                    match try_from_str(text_buffer.clone()) {
-                        Ok(new_value) => {
-                            *value = new_value;
-                        }
-                        Err(_) => {
-                            try_set.0 = Err(text_buffer);
-                        }
-                    }
-                }
-                option_dropdown.join() | text_edit
-            }
-        }
-    }
-
-    pub(in crate::gui) fn show_bitname_options(
-        ui: &mut egui::Ui,
-        bitname_data: &mut TrySetBitNameData,
-    ) -> Response {
-        let commitment_resp = ui.horizontal(|ui| {
-            ui.monospace("Commitment:       ")
-                | Self::show_option_field_default(
-                    ui,
-                    "bitname_data_commitment",
-                    Default::default(),
-                    &mut bitname_data.commitment,
-                    Hash::from_hex,
-                    |commitment| const_hex::encode(commitment),
-                )
-        });
-        let ipv4_resp = ui.horizontal(|ui| {
-            ui.monospace("IPv4 Address:       ")
-                | Self::show_option_field_default(
-                    ui,
-                    "bitname_data_ipv4",
-                    SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3000),
-                    &mut bitname_data.socket_addr_v4,
-                    |s| SocketAddrV4::from_str(&s),
-                    SocketAddrV4::to_string,
-                )
-        });
-        let ipv6_resp = ui.horizontal(|ui| {
-            ui.monospace("IPv6 Address:       ")
-                | Self::show_option_field_default(
-                    ui,
-                    "bitname_data_ipv6",
-                    SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 3000, 0, 0),
-                    &mut bitname_data.socket_addr_v6,
-                    |s| SocketAddrV6::from_str(&s),
-                    SocketAddrV6::to_string,
-                )
-        });
-        let paymail_fee_resp = ui.horizontal(|ui| {
-            ui.monospace("Paymail fee:       ")
-                | Self::show_option_field_default(
-                    ui,
-                    "bitname_data_paymail_fee",
-                    100,
-                    &mut bitname_data.paymail_fee_sats,
-                    |s| u64::from_str(&s),
-                    u64::to_string,
-                )
-        });
-        let xpubkey_resp = ui.horizontal(|ui| {
-            let default_pubkey = XPublicKey::try_from([0u8; 64]).unwrap();
-            ui.monospace("XPubKey:       ")
-                | Self::show_option_field_default(
-                    ui,
-                    "bitname_data_xpubkey",
-                    default_pubkey,
-                    &mut bitname_data.xpubkey,
-                    |s| XPublicKey::from_str(&s),
-                    XPublicKey::to_string,
-                )
-        });
-        commitment_resp.join()
-            | ipv4_resp.join()
-            | ipv6_resp.join()
-            | paymail_fee_resp.join()
-            | xpubkey_resp.join()
     }
 
     pub fn show(
@@ -291,13 +65,6 @@ impl TxCreator {
                         "regular",
                     ) | ui.selectable_value(
                         &mut self.tx_type,
-                        TxType::BitNameRegistration {
-                            plaintext_name: String::new(),
-                            bitname_data: Box::default(),
-                        },
-                        "register bitname",
-                    ) | ui.selectable_value(
-                        &mut self.tx_type,
                         TxType::BitNameReservation {
                             plaintext_name: String::new(),
                         },
@@ -308,19 +75,6 @@ impl TxCreator {
         });
         let tx_data_ui = match &mut self.tx_type {
             TxType::Regular => None,
-            TxType::BitNameRegistration {
-                plaintext_name,
-                bitname_data,
-            } => {
-                let plaintext_name_resp = ui.horizontal(|ui| {
-                    ui.monospace("Plaintext Name:       ")
-                        | ui.add(egui::TextEdit::singleline(plaintext_name))
-                });
-                let bitname_options_resp =
-                    Self::show_bitname_options(ui, bitname_data.as_mut());
-                let resp = plaintext_name_resp.join() | bitname_options_resp;
-                Some(resp)
-            }
             TxType::BitNameReservation { plaintext_name } => {
                 let inner_resp = ui.horizontal(|ui| {
                     ui.monospace("Plaintext Name:       ")
@@ -350,7 +104,7 @@ impl TxCreator {
             None => panic!("impossible! final tx should have been set"),
             Some(Ok(final_tx)) => final_tx,
             Some(Err(wallet_err)) => {
-                ui.monospace(format!("{wallet_err}"));
+                ui.monospace(format!("{wallet_err:#}"));
                 return Ok(());
             }
         };
@@ -360,9 +114,14 @@ impl TxCreator {
             let fee = self.value_in - self.value_out;
             ui.monospace(format!("fee(sats):  {}", fee.to_sat()));
             if ui.button("sign and send").clicked() {
-                let () = app.sign_and_send(final_tx.clone())?;
-                *base_tx = Transaction::default();
-                self.final_tx = None;
+                match app.sign_and_send(final_tx.clone()) {
+                    Ok(_) => {
+                        *base_tx = Transaction::default();
+                        self.final_tx = None;
+                    }
+                    // Shown until the transaction changes
+                    Err(err) => self.final_tx = Some(Err(err.into())),
+                }
             }
         } else {
             ui.label("Not Enough Value In");

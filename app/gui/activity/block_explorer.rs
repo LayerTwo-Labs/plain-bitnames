@@ -72,7 +72,14 @@ impl BlockExplorer {
                 } else {
                     "".into()
                 };
-                let num_sigops = body.authorizations.len();
+                let num_sigops = body
+                    .witnesses
+                    .iter()
+                    .map(|witness| {
+                        witness.authorizations.len()
+                            + witness.name_signatures.len()
+                    })
+                    .sum::<usize>();
                 ui.monospace(format!("Block hash:       {hash}"));
                 ui.monospace(format!("Merkle root:      {merkle_root}"));
                 ui.monospace(format!("Prev side:        {prev_side_hash}"));

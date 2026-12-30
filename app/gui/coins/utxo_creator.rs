@@ -7,6 +7,12 @@ use plain_bitnames::types::{
 
 use crate::{app::App, gui::util::InnerResponseExt};
 
+/// The owner of a coin that pays to an address or a BitName
+fn resolve(app: &App, dest: &str) -> anyhow::Result<types::CoinOwner> {
+    let dest: types::name::Destination = dest.trim().parse()?;
+    Ok(app.resolve_destination(&dest)?.owner)
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum UtxoType {
     Regular,
@@ -232,8 +238,8 @@ impl UtxoCreator {
         ui.horizontal(|ui| {
             match self.utxo_type {
                 UtxoType::Regular => {
-                    let address: Option<types::Address> =
-                        self.address.parse().ok();
+                    let address: Option<types::CoinOwner> =
+                        app.and_then(|app| resolve(app, &self.address).ok());
                     let value: Option<bitcoin::Amount> =
                         bitcoin::Amount::from_str_in(
                             &self.value,
@@ -257,7 +263,7 @@ impl UtxoCreator {
                             })
                             .unwrap_or_default();
                         let utxo = Output {
-                            address: address.expect("should not happen"),
+                            owner: address.expect("should not happen"),
                             content: OutputContent::Bitcoin(
                                 BitcoinOutputContent(
                                     value.expect("should not happen"),
@@ -297,7 +303,7 @@ impl UtxoCreator {
                         .clicked()
                     {
                         let utxo = Output {
-                            address: address.expect("invalid address"),
+                            owner: address.expect("invalid address").into(),
                             content: OutputContent::Withdrawal(
                                 WithdrawalOutputContent {
                                     value: value.expect("invalid value"),

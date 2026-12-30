@@ -7,7 +7,10 @@ use std::{
 };
 
 use clap::{Arg, Parser};
-use plain_bitnames::types::{Network, THIS_SIDECHAIN};
+use plain_bitnames::{
+    payloads::NodeLevel,
+    types::{Network, THIS_SIDECHAIN},
+};
 
 use crate::util::saturating_pred_level;
 
@@ -27,6 +30,7 @@ pub struct Config {
     pub network: Network,
     pub network_magic_override:
         Option<plain_bitnames::net::peer_message::MagicBytes>,
+    pub node_level: Option<NodeLevel>,
     pub private_rpc_addr: SocketAddr,
     pub rpc_addr: SocketAddr,
     pub server_names: HashSet<String>,
@@ -52,6 +56,7 @@ impl Config {
             net_addr,
             network,
             network_magic_override,
+            node_level,
             private_rpc_addr,
             rpc_addr,
             server_names,
@@ -85,6 +90,7 @@ impl Config {
             network_magic_override = network_magic_override.map(|magic|
                 tracing::field::display(const_hex::encode(magic))
             ),
+            node_level = node_level.map(u8::from),
             %private_rpc_addr,
             %rpc_addr,
             ?server_names,
@@ -241,6 +247,11 @@ pub(super) struct Cli {
     /// Manually provide the network magic bytes
     #[arg(long, value_parser = parse_network_magic)]
     network_magic: Option<[u8; 4]>,
+    /// Which data to keep about BitNames: 1 for only what is needed to check
+    /// blocks, 2 to add plaintext names and payloads, 3 to add second
+    /// payloads. By default, this is the level from the last run, or 2.
+    #[arg(long)]
+    node_level: Option<NodeLevel>,
     /// Socket address to host the private RPC server
     #[arg(default_value_t = DEFAULT_RPC_ADDR, long, short)]
     private_rpc_addr: SocketAddr,
@@ -304,6 +315,7 @@ impl Cli {
             net_addr: self.net_addr,
             network: self.network,
             network_magic_override: self.network_magic,
+            node_level: self.node_level,
             private_rpc_addr: self.private_rpc_addr,
             rpc_addr: self.rpc_addr,
             server_names: HashSet::from_iter(self.server_names),

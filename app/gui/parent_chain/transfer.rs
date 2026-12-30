@@ -95,7 +95,7 @@ impl Deposit {
                 Ok(address) => {
                     self.promise =
                         Some(poll_promise::Promise::spawn_async(async move {
-                            app.deposit(address, amount, fee)
+                            app.deposit(address.into(), amount, fee)
                                 .await
                                 .map_err(|e| format!("{e:#}"))
                         }));
