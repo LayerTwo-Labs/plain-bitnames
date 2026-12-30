@@ -3,7 +3,9 @@ use thiserror::Error;
 use transitive::Transitive;
 
 use crate::{
-    archive, mempool, net, state,
+    archive, mempool, net,
+    node::events,
+    state,
     types::{AmountOverflowError, BlockHash, proto},
 };
 
@@ -192,6 +194,8 @@ pub enum Error {
     DbEnv(#[from] env::Error),
     #[error("Database write error")]
     DbWrite(#[from] RwTxnError),
+    #[error("events task error")]
+    Events(#[from] events::Error),
     #[error("I/O error")]
     Io(#[from] std::io::Error),
     #[error("error requesting mainchain ancestors")]

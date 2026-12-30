@@ -97,6 +97,15 @@ pub struct WithdrawalBundleEvent {
     pub status: WithdrawalBundleEventStatus,
 }
 
+/// A change to the tip or the mempool, sent after the change is committed
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type")]
+pub enum NodeEvent {
+    MempoolAdd { txid: Txid, tx: Box<Transaction> },
+    MempoolRemove { txid: Txid },
+    NewTip { hash: BlockHash, height: u32 },
+}
+
 #[serde_as]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 pub struct WithdrawalBundle {
