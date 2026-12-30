@@ -15,6 +15,7 @@ use plain_bitnames_app_rpc_api::node::RpcClient as _;
 use crate::{
     batch_icann::batch_icann_trial,
     block_template::block_template_trial,
+    external_signer::external_signer_trial,
     ibd::{
         ibd_trial, reorg_across_deposit_trial, reorg_across_peg_history_trial,
     },
@@ -193,6 +194,11 @@ pub fn tests(
             failure_collector.clone(),
         ),
         deposit_withdraw_roundtrip_trial(
+            bin_paths.clone(),
+            file_registry.clone(),
+            failure_collector.clone(),
+        ),
+        external_signer_trial(
             bin_paths.clone(),
             file_registry.clone(),
             failure_collector.clone(),
