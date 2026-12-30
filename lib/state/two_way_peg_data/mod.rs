@@ -12,9 +12,10 @@ use crate::{
         rollback::{HeightStamped, RollBack},
     },
     types::{
-        AggregatedWithdrawal, AmountOverflowError, FilledOutput,
-        FilledOutputContent, InPoint, M6id, OutPoint, OutPointKey, SpentOutput,
-        WithdrawalBundle, WithdrawalBundleEvent, WithdrawalBundleEventStatus,
+        AggregatedWithdrawal, AmountOverflowError, BlockIndexEvents,
+        BlockIndexOutput, BlockIndexSpend, FilledOutput, FilledOutputContent,
+        InPoint, M6id, OutPoint, OutPointKey, SpentOutput, WithdrawalBundle,
+        WithdrawalBundleEvent, WithdrawalBundleEventStatus,
         WithdrawalBundleStatus, WithdrawalOutputContent,
         proto::mainchain::{BlockEvent, TwoWayPegData},
     },
@@ -179,6 +180,7 @@ fn recreate_bundle_outputs(
     m6id: M6id,
     bundle: &WithdrawalBundle,
 ) -> Result<(), Error> {
+    let mut bundle_returns = Vec::with_capacity(bundle.spend_utxos().len());
     for (vout, (_outpoint, output)) in bundle.spend_utxos().iter().enumerate() {
         let vout = u32::try_from(vout).expect("bundle outputs fit in u32");
         let recreated_outpoint = OutPoint::UnsuccessfulWithdrawal {
@@ -191,8 +193,19 @@ fn recreate_bundle_outputs(
             &OutPointKey::from(&recreated_outpoint),
             output,
         )?;
+        bundle_returns.push(BlockIndexOutput {
+            outpoint: recreated_outpoint,
+            output: output.clone(),
+        });
     }
-    Ok(())
+    state.record_block_index_events(
+        rwtxn,
+        block_height,
+        BlockIndexEvents {
+            bundle_returns,
+            ..Default::default()
+        },
+    )
 }
 
 /// Delete the outputs recreated from an unsuccessful (failed or
@@ -555,6 +568,21 @@ fn connect_withdrawal_bundle_confirmed(
                     )?;
                 }
                 state.utxos.clear(rwtxn)?;
+                let bundle_spends = utxos
+                    .keys()
+                    .map(|outpoint| BlockIndexSpend {
+                        outpoint: *outpoint,
+                        m6id,
+                    })
+                    .collect();
+                state.record_block_index_events(
+                    rwtxn,
+                    block_height,
+                    BlockIndexEvents {
+                        bundle_spends,
+                        ..Default::default()
+                    },
+                )?;
                 bundle = WithdrawalBundleInfo::UnknownConfirmed {
                     spend_utxos: utxos,
                 };
@@ -723,6 +751,14 @@ fn connect_2wpd_event(
             state
                 .utxos
                 .put(rwtxn, &OutPointKey::from(&outpoint), &output)?;
+            state.record_block_index_events(
+                rwtxn,
+                block_height,
+                BlockIndexEvents {
+                    deposits: vec![BlockIndexOutput { outpoint, output }],
+                    ..Default::default()
+                },
+            )?;
             *latest_deposit_block_hash = Some(event_block_hash);
         }
         BlockEvent::WithdrawalBundle(withdrawal_bundle_event) => {
@@ -818,6 +854,7 @@ pub fn maybe_create_withdrawal_bundle(
         return Ok(());
     };
     let m6id = bundle.compute_m6id();
+    let mut bundle_spends = Vec::with_capacity(bundle.spend_utxos().len());
     // Spend the selected outputs.
     for (outpoint, output) in bundle.spend_utxos() {
         let key = OutPointKey::from(outpoint);
@@ -832,7 +869,19 @@ pub fn maybe_create_withdrawal_bundle(
             inpoint: InPoint::Withdrawal { m6id },
         };
         state.stxos.put(rwtxn, &key, &spent_output)?;
+        bundle_spends.push(BlockIndexSpend {
+            outpoint: *outpoint,
+            m6id,
+        });
     }
+    state.record_block_index_events(
+        rwtxn,
+        block_height,
+        BlockIndexEvents {
+            bundle_spends,
+            ..Default::default()
+        },
+    )?;
     state.pending_withdrawal_bundle.put(rwtxn, &(), &m6id)?;
     let bundle_status = if let Some((_bundle, mut bundle_status)) =
         state.withdrawal_bundles.try_get(rwtxn, &m6id)?
@@ -1118,6 +1167,8 @@ pub fn disconnect(
     let block_height = state
         .try_get_height(rwtxn)?
         .expect("Height should not be None");
+    // This also deletes the bundle creation events of the block.
+    state.delete_block_index_events(rwtxn, block_height)?;
     let mut latest_deposit_block_hash = None;
     let mut latest_withdrawal_bundle_event_block_hash = None;
     // Undo a stale-bundle drop performed at this height. Drops are

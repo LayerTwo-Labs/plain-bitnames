@@ -4,7 +4,7 @@ use transitive::Transitive;
 
 use crate::{
     archive, mempool, net, state,
-    types::{AmountOverflowError, proto},
+    types::{AmountOverflowError, BlockHash, proto},
 };
 
 pub mod mainchain_task {
@@ -202,6 +202,8 @@ pub enum Error {
     Net(#[source] Box<net::Error>),
     #[error("net task error")]
     NetTask(#[source] Box<net_task::Error>),
+    #[error("block {block_hash} is not in the active chain")]
+    NotInActiveChain { block_hash: BlockHash },
     #[error("peer info stream closed")]
     PeerInfoRxClosed,
     #[error("Receive mainchain task response cancelled")]

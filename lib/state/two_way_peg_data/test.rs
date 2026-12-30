@@ -22,11 +22,11 @@ use crate::{
         },
     },
     types::{
-        Address, Coinbase, FilledOutput, FilledOutputContent,
-        FilledTransaction, InPoint, M6id, OutPoint, OutPointKey, SpentOutput,
-        Transaction, Txid, WithdrawalBundle, WithdrawalBundleEvent,
-        WithdrawalBundleEventStatus, WithdrawalBundleStatus,
-        WithdrawalOutputContent,
+        Address, BlockIndexEvents, BlockIndexOutput, BlockIndexSpend, Coinbase,
+        FilledOutput, FilledOutputContent, FilledTransaction, InPoint, M6id,
+        OutPoint, OutPointKey, SpentOutput, Transaction, Txid,
+        WithdrawalBundle, WithdrawalBundleEvent, WithdrawalBundleEventStatus,
+        WithdrawalBundleStatus, WithdrawalOutputContent,
         proto::mainchain::{
             BlockEvent, BlockInfo, Deposit, TwoWayPegData, two_way_peg_data,
         },
@@ -183,6 +183,19 @@ fn maybe_create_withdrawal_bundle_spends_outputs() -> anyhow::Result<()> {
     anyhow::ensure!(height == WITHDRAWAL_BUNDLE_FAILURE_GAP);
     anyhow::ensure!(bundle.spend_utxos().len() == 1);
     anyhow::ensure!(bundle.spend_utxos().contains_key(&withdrawal_outpoint));
+    // the block index records the spend at the creation height
+    let events =
+        state.get_block_index_events(&rwtxn, WITHDRAWAL_BUNDLE_FAILURE_GAP)?;
+    anyhow::ensure!(
+        events
+            == BlockIndexEvents {
+                bundle_spends: vec![BlockIndexSpend {
+                    outpoint: withdrawal_outpoint,
+                    m6id: pending_m6id,
+                }],
+                ..Default::default()
+            }
+    );
     rwtxn.commit()?;
     Ok(())
 }
@@ -234,6 +247,18 @@ fn failed_bundle_recreates_spendable_outputs() -> anyhow::Result<()> {
         .utxos
         .get(&rwtxn, &OutPointKey::from(&recreated_outpoint))?;
     anyhow::ensure!(recreated == withdrawal_output);
+    // the block index records the recreation at the failure height
+    let events = state.get_block_index_events(&rwtxn, failed_height)?;
+    anyhow::ensure!(
+        events
+            == BlockIndexEvents {
+                bundle_returns: vec![BlockIndexOutput {
+                    outpoint: recreated_outpoint,
+                    output: withdrawal_output.clone(),
+                }],
+                ..Default::default()
+            }
+    );
     // the original STXO record is untouched
     let stxo = state
         .stxos
@@ -308,6 +333,17 @@ fn stale_pending_bundle_dropped_and_rebundled() -> anyhow::Result<()> {
             .try_get(&rwtxn, &OutPointKey::from(&recreated_outpoint))?
             .is_some()
     );
+    let events = state.get_block_index_events(&rwtxn, drop_height)?;
+    anyhow::ensure!(
+        events
+            == BlockIndexEvents {
+                bundle_returns: vec![BlockIndexOutput {
+                    outpoint: recreated_outpoint,
+                    output: withdrawal_output.clone(),
+                }],
+                ..Default::default()
+            }
+    );
     // no fresh bundle yet: the failure gap applies after a drop
     state.height.put(&mut rwtxn, &(), &drop_height)?;
     maybe_create_withdrawal_bundle(&state, &mut rwtxn)?;
@@ -329,6 +365,17 @@ fn stale_pending_bundle_dropped_and_rebundled() -> anyhow::Result<()> {
     let (bundle, _) = state.try_get_pending_withdrawal_bundle(&rwtxn)?.unwrap();
     anyhow::ensure!(bundle.compute_m6id() != stale_m6id);
     anyhow::ensure!(bundle.spend_utxos().contains_key(&recreated_outpoint));
+    let events = state.get_block_index_events(
+        &rwtxn,
+        drop_height + WITHDRAWAL_BUNDLE_FAILURE_GAP,
+    )?;
+    anyhow::ensure!(
+        events.bundle_spends
+            == vec![BlockIndexSpend {
+                outpoint: recreated_outpoint,
+                m6id: bundle.compute_m6id(),
+            }]
+    );
     rwtxn.commit()?;
     Ok(())
 }
@@ -643,6 +690,17 @@ fn deposit_reorg_round_trips() -> anyhow::Result<()> {
         )?;
         anyhow::ensure!(state.utxos.try_get(&rwtxn, &deposit_key)?.is_some());
         anyhow::ensure!(state.deposit_blocks.last(&rwtxn)?.is_some());
+        let events = state.get_block_index_events(&rwtxn, 1)?;
+        anyhow::ensure!(
+            events
+                == BlockIndexEvents {
+                    deposits: vec![BlockIndexOutput {
+                        outpoint: OutPoint::Deposit(deposit_outpoint),
+                        output: bitcoin_filled_output(Address::ALL_ZEROS, 1000),
+                    }],
+                    ..Default::default()
+                }
+        );
         rwtxn.commit()?;
         block1
     };
@@ -657,6 +715,7 @@ fn deposit_reorg_round_trips() -> anyhow::Result<()> {
         state.disconnect_tip_header(&mut rwtxn, &block1)?;
         anyhow::ensure!(state.utxos.try_get(&rwtxn, &deposit_key)?.is_none());
         anyhow::ensure!(state.deposit_blocks.last(&rwtxn)?.is_none());
+        anyhow::ensure!(state.get_block_index_events(&rwtxn, 1)?.is_empty());
         rwtxn.commit()?;
     }
 

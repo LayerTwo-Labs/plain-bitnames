@@ -21,6 +21,11 @@ pub mod bitname_seq_id;
 pub use bitname_seq_id::BitNameSeqId;
 pub mod block;
 pub use block::{Block, Body, Coinbase, Header};
+pub mod block_index;
+pub use block_index::{
+    BlockIndex, BlockIndexEvents, BlockIndexOutput, BlockIndexSpend,
+    BlockIndexTx, MempoolTx,
+};
 pub mod constants;
 pub mod ecies;
 pub mod error;

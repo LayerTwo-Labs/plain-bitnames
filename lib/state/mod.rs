@@ -12,11 +12,11 @@ use sneed::{
 use crate::{
     types::{
         Address, AmountOverflowError, Authorized, AuthorizedTransaction,
-        BatchIcannRegistrationData, BitName, BlockHash, Body, CoinbaseTxid,
-        FilledOutput, FilledTransaction, GetAddress as _, GetValue as _,
-        Header, InPoint, M6id, MerkleRoot, Network, OutPoint, OutPointKey,
-        SpentOutput, Transaction, TxData, VERSION, Version, WithdrawalBundle,
-        WithdrawalBundleStatus,
+        BatchIcannRegistrationData, BitName, BlockHash, BlockIndexEvents, Body,
+        CoinbaseTxid, FilledOutput, FilledTransaction, GetAddress as _,
+        GetValue as _, Header, InPoint, M6id, MerkleRoot, Network, OutPoint,
+        OutPointKey, SpentOutput, Transaction, TxData, VERSION, Version,
+        WithdrawalBundle, WithdrawalBundleStatus,
         authorization::{self, BatchVerificationContext},
         constants,
         proto::mainchain::TwoWayPegData,
@@ -79,6 +79,10 @@ type WithdrawalBundlesDb = DatabaseUnique<
 #[derive(Clone)]
 pub struct State {
     bitnames: bitnames::Dbs,
+    /// Coin movements that no block body carries, keyed by the height of the
+    /// block that applied them
+    block_index_events:
+        DatabaseUnique<SerdeBincode<u32>, SerdeBincode<BlockIndexEvents>>,
     /// Sidechain heights for each coinbase txid
     pub coinbase_height:
         DatabaseUnique<SerdeBincode<CoinbaseTxid>, SerdeBincode<u32>>,
@@ -122,7 +126,7 @@ pub struct State {
 }
 
 impl State {
-    pub const NUM_DBS: u32 = bitnames::Dbs::NUM_DBS + 14;
+    pub const NUM_DBS: u32 = bitnames::Dbs::NUM_DBS + 15;
 
     pub fn new<Tls>(
         env: &sneed::Env<Tls>,
@@ -130,6 +134,8 @@ impl State {
     ) -> Result<Self, Error> {
         let mut rwtxn = env.write_txn()?;
         let bitnames = bitnames::Dbs::new(env, &mut rwtxn)?;
+        let block_index_events =
+            DatabaseUnique::create(env, &mut rwtxn, "block_index_events")?;
         let coinbase_height =
             DatabaseUnique::create(env, &mut rwtxn, "coinbase_height")?;
         let deposit_blocks =
@@ -191,6 +197,7 @@ impl State {
         rwtxn.commit()?;
         Ok(Self {
             bitnames,
+            block_index_events,
             coinbase_height,
             deposit_blocks,
             deposit_mainchain_height,
@@ -211,6 +218,46 @@ impl State {
 
     pub fn bitnames(&self) -> &bitnames::Dbs {
         &self.bitnames
+    }
+
+    /// Coin movements that the block at `height` applied outside its body
+    pub fn get_block_index_events(
+        &self,
+        rotxn: &RoTxn,
+        height: u32,
+    ) -> Result<BlockIndexEvents, Error> {
+        let events = self
+            .block_index_events
+            .try_get(rotxn, &height)?
+            .unwrap_or_default();
+        Ok(events)
+    }
+
+    /// Add `events` after the events already stored for the block at
+    /// `height`
+    pub(in crate::state) fn record_block_index_events(
+        &self,
+        rwtxn: &mut RwTxn,
+        height: u32,
+        events: BlockIndexEvents,
+    ) -> Result<(), Error> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut stored = self.get_block_index_events(rwtxn, height)?;
+        stored.extend(events);
+        self.block_index_events.put(rwtxn, &height, &stored)?;
+        Ok(())
+    }
+
+    /// Delete the events stored for the block at `height`
+    pub(in crate::state) fn delete_block_index_events(
+        &self,
+        rwtxn: &mut RwTxn,
+        height: u32,
+    ) -> Result<(), Error> {
+        self.block_index_events.delete(rwtxn, &height)?;
+        Ok(())
     }
 
     pub fn deposit_blocks(

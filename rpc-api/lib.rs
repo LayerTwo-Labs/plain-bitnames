@@ -29,8 +29,9 @@ pub mod node {
     use plain_bitnames_types::{
         Address, Authorization, Authorized, BatchIcannRegistrationData,
         BitNameData, BitNameDataUpdates, BitNameSeqId, BitcoinOutputContent,
-        Block, BlockHash, Body, FilledOutput, FilledOutputContent, Header,
-        InPoint, M6id, MerkleRoot, MutableBitNameData, OutPoint, Output,
+        Block, BlockHash, BlockIndex, BlockIndexOutput, BlockIndexSpend,
+        BlockIndexTx, Body, FilledOutput, FilledOutputContent, Header, InPoint,
+        M6id, MempoolTx, MerkleRoot, MutableBitNameData, OutPoint, Output,
         OutputContent, PointedOutput, SpentOutput, Transaction,
         TransactionData, TxIn, Txid, WithdrawalBundle, WithdrawalBundleStatus,
         WithdrawalOutputContent,
@@ -283,7 +284,8 @@ pub mod node {
         ref_schemas[
             Address, Authorization, BatchIcannRegistrationData,
             BitcoinOutputContent, BitName, BitNameDataUpdates, BitNameSeqId,
-            BlockHash, Body, FilledOutput,
+            BlockHash, BlockIndexOutput, BlockIndexSpend, BlockIndexTx, Body,
+            FilledOutput,
             FilledOutputContent, Header, InPoint, M6id, MerkleRoot,
             MutableBitNameData, OutPoint, Output, OutputContent, Outputs,
             PeerConnectionStatus, Signature, SpentOutput, Transaction,
@@ -345,6 +347,16 @@ pub mod node {
             &self,
             height: u32,
         ) -> RpcResult<Option<BlockHash>>;
+
+        /// Get the txids, sizes and encodings of the transactions of a block
+        /// in the active chain, with the outputs that the block created or
+        /// spent outside its body
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "get_block_index")]
+        async fn get_block_index(
+            &self,
+            block_hash: BlockHash,
+        ) -> RpcResult<BlockIndex>;
 
         /// Get mainchain blocks that commit to a specified block hash
         #[open_api_method(output_schema(
@@ -424,6 +436,12 @@ pub mod node {
         async fn latest_failed_withdrawal_bundle_height(
             &self,
         ) -> RpcResult<Option<u32>>;
+
+        /// List the transactions that the mempool holds, in no particular
+        /// order
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "list_mempool")]
+        async fn list_mempool(&self) -> RpcResult<Vec<MempoolTx>>;
 
         /// List peers
         #[method(name = "list_peers")]
