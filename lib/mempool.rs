@@ -8,8 +8,9 @@ use sneed::{
 };
 
 use crate::types::{
-    AuthorizedTransaction, BitNameSeqId, OutPoint, Transaction, Txid, VERSION,
-    Version, name::OpSigner,
+    AuthorizedTransaction, BitNameSeqId, Hash, OutPoint, Transaction, Txid,
+    VERSION, Version,
+    name::{NameOp, OpSigner},
 };
 
 #[allow(clippy::duplicated_attributes)]
@@ -150,6 +151,26 @@ impl MemPool {
         }
         self.transactions.put(txn, &txid, transaction)?;
         Ok(())
+    }
+
+    /// Payload hash that a waiting transaction of the owner sets
+    pub fn waiting_payload_hash(
+        &self,
+        rotxn: &RoTxn,
+        id: BitNameSeqId,
+    ) -> Result<Option<Hash>, Error> {
+        let Some(txid) =
+            self.name_ops.try_get(rotxn, &(id, OpSigner::Owner))?
+        else {
+            return Ok(None);
+        };
+        let tx = self.transactions.try_get(rotxn, &txid)?;
+        Ok(tx.and_then(|tx| match tx.transaction.name_op() {
+            Some(NameOp::SetPayload { payload_hash, .. }) => {
+                Some(*payload_hash)
+            }
+            _ => None,
+        }))
     }
 
     pub fn delete(&self, rwtxn: &mut RwTxn, txid: Txid) -> Result<(), Error> {

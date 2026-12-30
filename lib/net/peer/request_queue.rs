@@ -24,7 +24,10 @@ const fn request_cost(req: &Request) -> NonZeroU32 {
     match req {
         Request::GetBlock { .. } => NonZeroU32::new(1000).unwrap(),
         Request::GetHeaders { .. } => NonZeroU32::new(10_000).unwrap(),
-        Request::PushTransaction { .. } => NonZeroU32::new(10).unwrap(),
+        Request::PushTransaction { .. } | Request::PushNameData { .. } => {
+            NonZeroU32::new(10).unwrap()
+        }
+        Request::GetNameData { .. } => NonZeroU32::new(1000).unwrap(),
     }
 }
 

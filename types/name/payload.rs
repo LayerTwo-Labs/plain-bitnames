@@ -29,7 +29,7 @@ pub enum PayloadError {
 macro_rules! payload {
     ($(#[$outer:meta])* $ident:ident, $size:expr, $body_size:expr) => {
         $(#[$outer])*
-        #[derive(Clone, Debug, Eq, PartialEq)]
+        #[derive(borsh::BorshSerialize, Clone, Debug, Eq, PartialEq)]
         pub struct $ident {
             /// Layout of `body`
             pub version: u8,

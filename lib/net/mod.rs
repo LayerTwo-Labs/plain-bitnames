@@ -16,6 +16,7 @@ use tracing::instrument;
 
 use crate::{
     archive::Archive,
+    payloads::PayloadStore,
     state::State,
     types::{
         AuthorizedTransaction, Network, VERSION, Version,
@@ -289,6 +290,7 @@ pub struct Net {
     pub(crate) batch_verification_ctxt: BatchVerificationContext,
     pub dns_resolver: Arc<TokioResolver>,
     magic_bytes: peer_message::MagicBytes,
+    pub(crate) payloads: PayloadStore,
     state: State,
     active_peers: Arc<RwLock<HashMap<SocketAddr, PeerConnectionHandle>>>,
     // None indicates that the stream has ended
@@ -406,6 +408,7 @@ impl Net {
             archive: self.archive.clone(),
             batch_verification_ctxt: self.batch_verification_ctxt,
             magic_bytes: self.magic_bytes,
+            payloads: self.payloads.clone(),
             resolved_address: resolved_addr,
             state: self.state.clone(),
         };
@@ -464,6 +467,7 @@ impl Net {
         batch_verification_ctxt: BatchVerificationContext,
         magic_bytes_override: Option<peer_message::MagicBytes>,
         network: Network,
+        payloads: PayloadStore,
         state: State,
         bind_addr: SocketAddr,
         add_peers: HashSet<PeerAddress>,
@@ -498,12 +502,12 @@ impl Net {
             && (db_version
                 < (Version {
                     major: 0,
-                    minor: 17,
-                    patch: 6,
+                    minor: 22,
+                    patch: 0,
                 })
                 || db_version > *VERSION)
         {
-            // types for `known_peers` db changed in v0.17.6
+            // v0.22.0 started a new chain
             return Err(Error::IncompatibleVersion {
                 version: db_version,
                 db_path: env.path().to_path_buf(),
@@ -526,6 +530,7 @@ impl Net {
             batch_verification_ctxt,
             dns_resolver,
             magic_bytes,
+            payloads,
             state,
             active_peers,
             peer_info_tx,
@@ -609,6 +614,7 @@ impl Net {
             archive: self.archive.clone(),
             batch_verification_ctxt: self.batch_verification_ctxt,
             magic_bytes: self.magic_bytes,
+            payloads: self.payloads.clone(),
             resolved_address: addr.into(),
             state: self.state.clone(),
         };
@@ -654,6 +660,27 @@ impl Net {
             return false;
         }
         true
+    }
+
+    /// Send a request to all active peers, except those in the provided set
+    pub fn push_request(
+        &self,
+        exclude: &HashSet<SocketAddr>,
+        request: &PeerRequest,
+    ) {
+        for (addr, peer) in self.active_peers.read().iter() {
+            if exclude.contains(addr)
+                || peer.connection_status() != PeerConnectionStatus::Connected
+            {
+                continue;
+            }
+            if let Err(_send_err) = peer
+                .internal_message_tx
+                .unbounded_send(request.clone().into())
+            {
+                tracing::warn!("Failed to push a request to peer at {addr}")
+            }
+        }
     }
 
     /// Push a tx to all active peers, except those in the provided set

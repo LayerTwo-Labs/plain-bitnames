@@ -3,7 +3,7 @@ use thiserror::Error;
 use transitive::Transitive;
 
 use crate::{
-    archive, mempool, net, state,
+    archive, mempool, net, payloads, state,
     types::{AmountOverflowError, proto},
 };
 
@@ -89,7 +89,8 @@ pub mod net_task {
     use transitive::Transitive;
 
     use crate::{
-        archive, mempool, net, node::error::mainchain_task, state, types::proto,
+        archive, mempool, net, node::error::mainchain_task, payloads, state,
+        types::proto,
     };
 
     #[derive(Debug, Error)]
@@ -134,6 +135,9 @@ pub mod net_task {
         #[error("Net error")]
         #[fatal(true)]
         Net(#[from] Box<net::Error>),
+        #[error("payload store error")]
+        #[fatal(true)]
+        Payloads(#[from] payloads::Error),
         #[error("peer info stream closed")]
         #[fatal(true)]
         PeerInfoRxClosed,
@@ -202,6 +206,8 @@ pub enum Error {
     Net(#[source] Box<net::Error>),
     #[error("net task error")]
     NetTask(#[source] Box<net_task::Error>),
+    #[error("payload store error")]
+    Payloads(#[from] payloads::Error),
     #[error("peer info stream closed")]
     PeerInfoRxClosed,
     #[error("Receive mainchain task response cancelled")]

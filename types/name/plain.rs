@@ -83,7 +83,16 @@ pub fn is_icann_name(name: &str) -> bool {
 }
 
 /// A name as it is stored in table 2
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(
+    borsh::BorshSerialize,
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    PartialEq,
+    Serialize,
+)]
 pub struct PlainName {
     /// Padded with zeros
     pub name: [u8; NAME_SIZE],

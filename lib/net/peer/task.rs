@@ -752,6 +752,46 @@ impl ConnectionTask {
         }
     }
 
+    /// Send what this node knows about the requested names
+    fn handle_get_name_data(
+        ctxt: &ConnectionContext,
+        forward_response_spawner: &join_set::Spawner<ForwardResponseResult>,
+        response_tx: SendStream,
+        request: message::GetNameDataRequest,
+    ) {
+        let env = ctxt.env.clone();
+        let payloads = ctxt.payloads.clone();
+        let state = ctxt.state.clone();
+        forward_response_spawner.spawn_blocking(move || {
+            let mut res = Vec::new();
+            {
+                let rotxn = env.read_txn()?;
+                let names = state.names().view(&rotxn);
+                for id in request
+                    .ids
+                    .into_iter()
+                    .take(message::GetNameDataRequest::MAX_IDS)
+                {
+                    let Some(row) = names.row(id)? else {
+                        continue;
+                    };
+                    let mut data = payloads.get(&rotxn, &row)?;
+                    if !request.second {
+                        data.second = None;
+                    }
+                    if data.name.is_some() || data.first.is_some() {
+                        res.push(data);
+                    }
+                }
+            }
+            let response = ResponseMessage::NameData(res);
+            Ok(ForwardResponseItem {
+                serialized_response: bincode::serialize(&response)?,
+                response_tx,
+            })
+        });
+    }
+
     /// Record a peer state, evicting the least recently received states if the
     /// cache is full. Returns the ID of the recorded peer state.
     fn insert_peer_state(
@@ -785,6 +825,16 @@ impl ConnectionTask {
                 let new_peer_state_id =
                     Self::insert_peer_state(peer_states, new_peer_state);
                 if *peer_state != Some(new_peer_state_id) {
+                    let old_level = peer_state
+                        .and_then(|id| peer_states.get(&id))
+                        .map(|peer_state| peer_state.level);
+                    if old_level != Some(new_peer_state.level) {
+                        info_tx
+                            .unbounded_send(Info::PeerLevel(
+                                new_peer_state.level,
+                            ))
+                            .map_err(|_| Error::SendInfo)?;
+                    }
                     let ctxt = Arc::clone(ctxt);
                     let info_tx = info_tx.clone();
                     let request_queue = mailbox_sender.request_tx.clone();
@@ -833,6 +883,28 @@ impl ConnectionTask {
             )) => {
                 Self::handle_push_tx(ctxt, info_tx, response_tx, transaction)
                     .await
+            }
+            RequestMessage::Request(Request::GetNameData(request)) => {
+                let () = Self::handle_get_name_data(
+                    ctxt,
+                    &mailbox_sender.forward_response_spawner,
+                    response_tx,
+                    request,
+                );
+                Ok(())
+            }
+            RequestMessage::Request(Request::PushNameData(
+                message::PushNameDataRequest { data, sequence: _ },
+            )) => {
+                Connection::send_response(
+                    ctxt.magic_bytes,
+                    response_tx,
+                    ResponseMessage::NameDataReceived,
+                )
+                .await?;
+                info_tx
+                    .unbounded_send(Info::NewNameData(Box::new(data)))
+                    .map_err(|_| Error::SendInfo)
             }
         }
     }
@@ -957,6 +1029,11 @@ impl ConnectionTask {
                     });
                 }
                 MailboxItem::Heartbeat => {
+                    let level = {
+                        let rotxn =
+                            ctxt.env.read_txn().map_err(EnvError::from)?;
+                        ctxt.payloads.level(&rotxn)?
+                    };
                     let tip_info = 'tip_info: {
                         let rotxn =
                             ctxt.env.read_txn().map_err(EnvError::from)?;
@@ -986,6 +1063,7 @@ impl ConnectionTask {
                     let heartbeat_msg = Heartbeat(PeerState {
                         tip_info,
                         version: *VERSION,
+                        level,
                     });
                     self.mailbox_tx.request_tx.send_heartbeat(heartbeat_msg)?;
                 }
@@ -1035,6 +1113,7 @@ mod tests {
     fn peer_state(patch: u64) -> PeerState {
         PeerState {
             tip_info: None,
+            level: Default::default(),
             version: Version {
                 major: 0,
                 minor: 0,

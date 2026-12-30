@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     net::peer::{PeerState, PeerStateId},
+    payloads::NameData,
     types::{
-        AuthorizedTransaction, Block, BlockHash, Header, Network, Tip, Txid,
+        AuthorizedTransaction, BitNameSeqId, Block, BlockHash, Header, Network,
+        Tip, Txid,
     },
 };
 
@@ -16,12 +18,13 @@ pub const MAGIC_BYTES_LEN: usize = 4;
 
 pub type MagicBytes = [u8; MAGIC_BYTES_LEN];
 
-// First 4 bytes are the US-TTY (LSB left) Baudot–Murray code for "BTNMS".
+// First 4 bytes are the US-TTY (LSB left) Baudot–Murray code for "BTNM2",
+// where 2 is the letter W, so that nodes of the first chain don't connect.
 // The least significant bits of the 4th byte encode the network
 // identifier.
 pub const fn magic_bytes(network: Network) -> MagicBytes {
     const PREFIX: [u8; 4] =
-        [0b1100_1100, 0b0001_1001, 0b1100_0010, 0b1000_0000];
+        [0b1100_1100, 0b0001_1001, 0b1100_1001, 0b1000_0000];
     const fn network_identifier(network: Network) -> u8 {
         match network {
             Network::Regtest => 0b0000_0000,
@@ -126,11 +129,51 @@ impl PushTransactionRequest {
     }
 }
 
+/// Request plaintext names and payloads
+#[derive(BorshSerialize, Clone, Debug, Deserialize, Serialize)]
+pub struct GetNameDataRequest {
+    pub ids: Vec<BitNameSeqId>,
+    /// Include the second payloads
+    pub second: bool,
+    /// Requests with the same hash are only sent once, but peers can learn
+    /// more in the meantime. Only relevant for the requester, so
+    /// serialization is skipped.
+    #[serde(skip)]
+    pub sequence: u64,
+}
+
+impl GetNameDataRequest {
+    pub const MAX_IDS: usize = 500;
+
+    /// Limit bytes to read in a response to a request
+    pub const fn read_response_limit(&self) -> NonZeroUsize {
+        NonZeroUsize::new((Self::MAX_IDS + 1) * NameData::MAX_SIZE).unwrap()
+    }
+}
+
+/// Announce a plaintext name and its payloads
+#[derive(BorshSerialize, Clone, Debug, Deserialize, Serialize)]
+pub struct PushNameDataRequest {
+    pub data: NameData,
+    /// Only relevant for the sender, so serialization is skipped
+    #[serde(skip)]
+    pub sequence: u64,
+}
+
+impl PushNameDataRequest {
+    /// Limit bytes to read in a response to a request
+    pub const fn read_response_limit(&self) -> NonZeroUsize {
+        NonZeroUsize::new(256).unwrap()
+    }
+}
+
 #[derive(BorshSerialize, Clone, Debug)]
 pub enum Request {
     GetBlock(GetBlockRequest),
     GetHeaders(GetHeadersRequest),
     PushTransaction(PushTransactionRequest),
+    GetNameData(GetNameDataRequest),
+    PushNameData(PushNameDataRequest),
 }
 
 impl Request {
@@ -141,6 +184,8 @@ impl Request {
             Self::GetBlock(request) => request.read_response_limit(),
             Self::GetHeaders(request) => request.read_response_limit(),
             Self::PushTransaction(request) => request.read_response_limit(),
+            Self::GetNameData(request) => request.read_response_limit(),
+            Self::PushNameData(request) => request.read_response_limit(),
         }
     }
 }
@@ -160,6 +205,18 @@ impl From<GetHeadersRequest> for Request {
 impl From<PushTransactionRequest> for Request {
     fn from(request: PushTransactionRequest) -> Self {
         Self::PushTransaction(request)
+    }
+}
+
+impl From<GetNameDataRequest> for Request {
+    fn from(request: GetNameDataRequest) -> Self {
+        Self::GetNameData(request)
+    }
+}
+
+impl From<PushNameDataRequest> for Request {
+    fn from(request: PushNameDataRequest) -> Self {
+        Self::PushNameData(request)
     }
 }
 
@@ -204,6 +261,8 @@ impl<'a> Serialize for RequestMessageRef<'a> {
             GetBlock(&'b GetBlockRequest),
             GetHeaders(&'b GetHeadersRequest),
             PushTransaction(&'b PushTransactionRequest),
+            GetNameData(&'b GetNameDataRequest),
+            PushNameData(&'b PushNameDataRequest),
         }
 
         let repr = match self {
@@ -216,6 +275,8 @@ impl<'a> Serialize for RequestMessageRef<'a> {
                 Request::PushTransaction(request) => {
                     Repr::PushTransaction(request)
                 }
+                Request::GetNameData(request) => Repr::GetNameData(request),
+                Request::PushNameData(request) => Repr::PushNameData(request),
             },
         };
         repr.serialize(serializer)
@@ -227,7 +288,9 @@ impl<'a> Serialize for RequestMessageRef<'a> {
 #[transitive(
     from(GetBlockRequest, Request),
     from(GetHeadersRequest, Request),
-    from(PushTransactionRequest, Request)
+    from(PushTransactionRequest, Request),
+    from(GetNameDataRequest, Request),
+    from(PushNameDataRequest, Request)
 )]
 pub enum RequestMessage {
     Heartbeat(Heartbeat),
@@ -274,12 +337,16 @@ impl<'de> Deserialize<'de> for RequestMessage {
             GetBlock(GetBlockRequest),
             GetHeaders(GetHeadersRequest),
             PushTransaction(PushTransactionRequest),
+            GetNameData(GetNameDataRequest),
+            PushNameData(PushNameDataRequest),
         }
         let res = match Repr::deserialize(deserializer)? {
             Repr::Heartbeat(heartbeat) => heartbeat.into(),
             Repr::GetBlock(request) => request.into(),
             Repr::GetHeaders(request) => request.into(),
             Repr::PushTransaction(request) => request.into(),
+            Repr::GetNameData(request) => request.into(),
+            Repr::PushNameData(request) => request.into(),
         };
         Ok(res)
     }
@@ -299,6 +366,9 @@ pub enum ResponseMessage {
     },
     TransactionAccepted(Txid),
     TransactionRejected(Txid),
+    /// What the peer knows about the requested names
+    NameData(#[educe(Debug(ignore))] Vec<NameData>),
+    NameDataReceived,
 }
 
 impl ResponseMessage {

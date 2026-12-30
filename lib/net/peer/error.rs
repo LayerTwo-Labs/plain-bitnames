@@ -471,14 +471,22 @@ pub(in crate::net::peer) mod forward_response {
         Archive(#[source] Box<crate::archive::Error>),
         #[error("bincode error")]
         Bincode(#[from] bincode::Error),
+        #[error("payload store error")]
+        Payloads(#[source] Box<crate::payloads::Error>),
         #[error(transparent)]
         ReadTxn(#[from] sneed::env::error::ReadTxn),
+        #[error("state error")]
+        State(#[source] Box<crate::state::Error>),
     }
 
     impl Recoverable for TaskError {
         fn may_reconnect(&self) -> bool {
             match self {
-                Self::Archive(_) | Self::Bincode(_) | Self::ReadTxn(_) => true,
+                Self::Archive(_)
+                | Self::Bincode(_)
+                | Self::Payloads(_)
+                | Self::ReadTxn(_)
+                | Self::State(_) => true,
             }
         }
     }
@@ -486,6 +494,18 @@ pub(in crate::net::peer) mod forward_response {
     impl From<crate::archive::Error> for TaskError {
         fn from(err: crate::archive::Error) -> Self {
             Self::Archive(Box::new(err))
+        }
+    }
+
+    impl From<crate::payloads::Error> for TaskError {
+        fn from(err: crate::payloads::Error) -> Self {
+            Self::Payloads(Box::new(err))
+        }
+    }
+
+    impl From<crate::state::Error> for TaskError {
+        fn from(err: crate::state::Error) -> Self {
+            Self::State(Box::new(err))
         }
     }
 
@@ -562,6 +582,8 @@ pub enum Error {
     MissingPeerState(PeerStateId),
     #[error(transparent)]
     ReceiveResponse(#[from] connection::ReceiveResponse),
+    #[error("payload store error")]
+    Payloads(#[from] crate::payloads::Error),
     #[error("Failed to push blocking task")]
     SendBlockingTask,
     #[error(transparent)]
@@ -588,6 +610,7 @@ impl Recoverable for Error {
             Self::Archive(_)
             | Self::DbEnv(_)
             | Self::MissingPeerState(_)
+            | Self::Payloads(_)
             | Self::SendBlockingTask
             | Self::SendInfo
             | Self::State(_) => true,

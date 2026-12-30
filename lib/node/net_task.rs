@@ -1,7 +1,7 @@
 //! Task to manage peers and their responses
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -36,9 +36,10 @@ use crate::{
         mainchain_task::{self, MainchainTaskHandle},
         supervise,
     },
+    payloads::{NameData, NodeLevel, PayloadStore},
     state::{self, State},
     types::{
-        BmmResult, Body, Header, Tip,
+        BitNameSeqId, BmmResult, Body, Header, Tip,
         authorization::BatchVerificationContext,
         net::{PeerAddress, ResolvedPeerAddress},
         nonempty::NonEmpty,
@@ -130,6 +131,7 @@ fn connect_tip_(
     archive: &Archive,
     batch_verification_ctxt: &BatchVerificationContext,
     mempool: &MemPool,
+    payloads: &PayloadStore,
     state: &State,
     header: &Header,
     body: &Body,
@@ -169,6 +171,40 @@ fn connect_tip_(
         let () = mempool.delete(rwtxn, transaction.txid())?;
     }
     recheck_name_ops(rwtxn, mempool, state, prev_main_height)?;
+    let changed = changed_names(rwtxn, state)?;
+    refresh_payloads(rwtxn, payloads, state, changed, prev_main_height)?;
+    payloads.prune_cache(rwtxn, prev_main_height)?;
+    Ok(())
+}
+
+/// Names that changed in the last block
+fn changed_names(
+    rotxn: &sneed::RoTxn<'_>,
+    state: &State,
+) -> Result<Vec<BitNameSeqId>, Error> {
+    let Some(height) = state.try_get_height(rotxn)? else {
+        return Ok(Vec::new());
+    };
+    Ok(state
+        .names()
+        .changed_ids(rotxn, height)?
+        .unwrap_or_default())
+}
+
+/// Bring tables 2 and 3 up to date with table 1
+fn refresh_payloads(
+    rwtxn: &mut RwTxn<'_>,
+    payloads: &PayloadStore,
+    state: &State,
+    changed: Vec<BitNameSeqId>,
+    main_height: u32,
+) -> Result<(), Error> {
+    for id in changed {
+        // A row is missing after its registration was undone
+        if let Some(row) = state.names().view(rwtxn).row(id)? {
+            payloads.refresh(rwtxn, &row, main_height)?;
+        }
+    }
     Ok(())
 }
 
@@ -204,6 +240,7 @@ pub(in crate::node) fn disconnect_tip_(
     rwtxn: &mut RwTxn<'_>,
     archive: &Archive,
     mempool: &MemPool,
+    payloads: &PayloadStore,
     state: &State,
 ) -> Result<(), Error> {
     let tip_block_hash =
@@ -242,10 +279,14 @@ pub(in crate::node) fn disconnect_tip_(
             block_info: block_infos.into_iter().rev().collect(),
         }
     };
+    let changed = changed_names(rwtxn, state)?;
+    let main_height =
+        archive.get_main_height(rwtxn, tip_header.prev_main_hash)?;
     let () = state.disconnect_withdrawal_bundle_creation(rwtxn)?;
     let () = state.disconnect_tip_body(rwtxn, &tip_header, &tip_body)?;
     let () = state.disconnect_two_way_peg_data(rwtxn, &two_way_peg_data)?;
     let () = state.disconnect_tip_header(rwtxn, &tip_header)?;
+    refresh_payloads(rwtxn, payloads, state, changed, main_height)?;
     for transaction in tip_body.authorized_transactions().iter().rev() {
         match mempool.put(rwtxn, transaction) {
             Ok(()) => (),
@@ -275,6 +316,7 @@ fn reorg_to_tip<ThreadLocalStorage>(
     archive: &Archive,
     batch_verification_ctxt: &BatchVerificationContext,
     mempool: &MemPool,
+    payloads: &PayloadStore,
     state: &State,
     #[cfg(feature = "zmq")] zmq_pub_handler: &ZmqPubHandler,
     new_tip: Tip,
@@ -359,7 +401,8 @@ fn reorg_to_tip<ThreadLocalStorage>(
                 tip_height + 1
             };
         for _ in 0..disconnects {
-            let () = disconnect_tip_(&mut rwtxn, archive, mempool, state)?;
+            let () =
+                disconnect_tip_(&mut rwtxn, archive, mempool, payloads, state)?;
         }
     }
     {
@@ -411,6 +454,7 @@ fn reorg_to_tip<ThreadLocalStorage>(
             archive,
             batch_verification_ctxt,
             mempool,
+            payloads,
             state,
             header,
             body,
@@ -493,8 +537,135 @@ struct NetTaskContext {
 type NewTipReadyMessage =
     (Tip, Option<SocketAddr>, Option<oneshot::Sender<bool>>);
 
+/// Asked of the net task by this node
+#[derive(Debug)]
+pub(super) enum PayloadRequest {
+    /// Tell peers about a name
+    Announce(NameData),
+    /// Ask peers about a name
+    Fetch(BitNameSeqId),
+    /// Ask peers about everything that this node is missing
+    Rescan,
+}
+
+/// What to ask a peer about plaintext names and payloads
+struct PeerNameSync {
+    level: NodeLevel,
+    /// Ask about missing names from this ID on. `None` when all were asked.
+    cursor: Option<BitNameSeqId>,
+    /// Names to ask about first
+    queue: BTreeSet<BitNameSeqId>,
+    in_flight: bool,
+}
+
+/// Asks peers about names, one batch at a time for each peer
+#[derive(Default)]
+struct NameSync {
+    peers: HashMap<SocketAddr, PeerNameSync>,
+    /// Makes requests unique
+    sequence: u64,
+}
+
+impl NameSync {
+    fn set_level(&mut self, addr: SocketAddr, level: NodeLevel) {
+        self.peers.insert(
+            addr,
+            PeerNameSync {
+                level,
+                cursor: Some(BitNameSeqId::FIRST),
+                queue: BTreeSet::new(),
+                in_flight: false,
+            },
+        );
+    }
+
+    fn rescan(&mut self) {
+        for peer in self.peers.values_mut() {
+            peer.cursor = Some(BitNameSeqId::FIRST);
+        }
+    }
+
+    fn queue(&mut self, ids: &BTreeSet<BitNameSeqId>) {
+        for peer in self.peers.values_mut() {
+            // Names after the cursor are asked about anyway
+            peer.queue.extend(
+                ids.iter()
+                    .copied()
+                    .filter(|id| peer.cursor.is_none_or(|cursor| *id < cursor)),
+            );
+        }
+    }
+
+    fn response_received(&mut self, addr: SocketAddr) {
+        if let Some(peer) = self.peers.get_mut(&addr) {
+            peer.in_flight = false;
+        }
+    }
+
+    fn next_sequence(&mut self) -> u64 {
+        self.sequence += 1;
+        self.sequence
+    }
+
+    /// Send the next requests
+    fn poll(&mut self, ctxt: &NetTaskContext) -> Result<(), Error> {
+        const MAX_IDS: usize = peer_message::GetNameDataRequest::MAX_IDS;
+        let payloads = &ctxt.net.payloads;
+        let newly_missing = payloads.take_newly_missing();
+        if !newly_missing.is_empty() {
+            self.queue(&newly_missing);
+        }
+        if self.peers.values().all(|peer| {
+            peer.in_flight || (peer.queue.is_empty() && peer.cursor.is_none())
+        }) {
+            return Ok(());
+        }
+        let rotxn = ctxt.env.read_txn().map_err(EnvError::from)?;
+        let level = payloads.level(&rotxn)?;
+        for (addr, peer) in &mut self.peers {
+            if peer.in_flight {
+                continue;
+            }
+            if peer.level < NodeLevel::Names || level < NodeLevel::Names {
+                peer.queue.clear();
+                peer.cursor = None;
+                continue;
+            }
+            let mut ids = Vec::new();
+            while ids.len() < MAX_IDS
+                && let Some(id) = peer.queue.pop_first()
+            {
+                if payloads.is_missing(&rotxn, id)? {
+                    ids.push(id);
+                }
+            }
+            if ids.is_empty()
+                && let Some(cursor) = peer.cursor
+            {
+                ids = payloads.missing_from(&rotxn, cursor, MAX_IDS)?;
+                peer.cursor = ids.last().map(|last| last.next());
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            self.sequence += 1;
+            let request: PeerRequest = peer_message::GetNameDataRequest {
+                ids,
+                second: level >= NodeLevel::SecondPayloads
+                    && peer.level >= NodeLevel::SecondPayloads,
+                sequence: self.sequence,
+            }
+            .into();
+            peer.in_flight =
+                ctxt.net.push_internal_message(request.into(), *addr);
+        }
+        Ok(())
+    }
+}
+
 struct NetTask {
     ctxt: NetTaskContext,
+    payload_request_rx: UnboundedReceiver<PayloadRequest>,
     /// Receive a request to forward to the mainchain task, with the address of
     /// the peer connection that caused the request, and the peer state ID of
     /// the request
@@ -525,6 +696,75 @@ struct NetTask {
 }
 
 impl NetTask {
+    /// Store plaintext names and payloads from a peer. Returns those that were
+    /// new.
+    fn store_name_data(
+        ctxt: &NetTaskContext,
+        requested: bool,
+        data: Vec<NameData>,
+    ) -> Result<Vec<NameData>, Error> {
+        let mut rwtxn = ctxt.env.write_txn().map_err(EnvError::from)?;
+        let main_height = ctxt
+            .archive
+            .side_tips()
+            .get_mainchain_tip(&rwtxn)
+            .map_err(archive::Error::from)?
+            .tip_info
+            .map_or(0, |info| info.height);
+        let level = ctxt.net.payloads.level(&rwtxn)?;
+        // A node that only keeps table 1 can still ask for a single payload
+        if level < NodeLevel::Names && !requested {
+            return Ok(Vec::new());
+        }
+        let mut res = Vec::new();
+        for mut data in data {
+            if level < NodeLevel::SecondPayloads && !requested {
+                data.second = None;
+            }
+            let Some(row) = ctxt.state.names().view(&rwtxn).row(data.id)?
+            else {
+                continue;
+            };
+            let waiting_hash =
+                ctxt.mempool.waiting_payload_hash(&rwtxn, data.id)?;
+            if ctxt.net.payloads.add(
+                &mut rwtxn,
+                &row,
+                waiting_hash,
+                &data,
+                main_height,
+            )? {
+                res.push(data);
+            }
+        }
+        rwtxn.commit().map_err(RwTxnError::from)?;
+        Ok(res)
+    }
+
+    fn handle_payload_request(
+        ctxt: &NetTaskContext,
+        name_sync: &mut NameSync,
+        request: PayloadRequest,
+    ) {
+        let request: PeerRequest = match request {
+            PayloadRequest::Announce(data) => {
+                peer_message::PushNameDataRequest {
+                    data,
+                    sequence: name_sync.next_sequence(),
+                }
+                .into()
+            }
+            PayloadRequest::Fetch(id) => peer_message::GetNameDataRequest {
+                ids: vec![id],
+                second: true,
+                sequence: name_sync.next_sequence(),
+            }
+            .into(),
+            PayloadRequest::Rescan => return name_sync.rescan(),
+        };
+        ctxt.net.push_request(&HashSet::new(), &request);
+    }
+
     fn handle_response(
         ctxt: &NetTaskContext,
         // Attempt to switch to a descendant tip once a body has been
@@ -900,8 +1140,21 @@ impl NetTask {
                 PeerResponse::TransactionRejected(_),
             ) => Ok(()),
             (
+                PeerRequest::GetNameData(request),
+                PeerResponse::NameData(mut data),
+            ) => {
+                data.retain(|data| request.ids.contains(&data.id));
+                let _new = Self::store_name_data(ctxt, true, data)?;
+                Ok(())
+            }
+            (PeerRequest::PushNameData(_), PeerResponse::NameDataReceived) => {
+                Ok(())
+            }
+            (
                 req @ (PeerRequest::GetBlock { .. }
                 | PeerRequest::GetHeaders { .. }
+                | PeerRequest::GetNameData { .. }
+                | PeerRequest::PushNameData { .. }
                 | PeerRequest::PushTransaction { .. }),
                 resp,
             ) => {
@@ -930,6 +1183,7 @@ impl NetTask {
                 &mut rwtxn,
                 &ctxt.archive,
                 &ctxt.mempool,
+                &ctxt.net.payloads,
                 &ctxt.state,
             )?;
         }
@@ -949,6 +1203,7 @@ impl NetTask {
                 &ctxt.archive,
                 &ctxt.net.batch_verification_ctxt,
                 &ctxt.mempool,
+                &ctxt.net.payloads,
                 &ctxt.state,
                 #[cfg(feature = "zmq")]
                 &ctxt.zmq_pub_handler,
@@ -1057,6 +1312,7 @@ impl NetTask {
             // attempting to reorg to the new tip, on the corresponding oneshot
             // receiver.
             NewTipReady(Tip, Option<SocketAddr>, Option<oneshot::Sender<bool>>),
+            PayloadRequest(PayloadRequest),
             PeerInfo(Option<(SocketAddr, Option<PeerConnectionInfo>)>),
             // Signal to reconnect to a peer
             ReconnectPeer(ResolvedPeerAddress),
@@ -1107,6 +1363,8 @@ impl NetTask {
             self.new_tip_ready_rx.map(|(block_hash, addr, resp_tx)| {
                 MailboxItem::NewTipReady(block_hash, addr, resp_tx)
             });
+        let payload_request_stream =
+            self.payload_request_rx.map(MailboxItem::PayloadRequest);
         let peer_info_stream = StreamNotifyClose::new(self.peer_info_rx)
             .map(MailboxItem::PeerInfo);
         let (reconnect_peer_spawner, reconnect_peer_rx) = join_set::new();
@@ -1117,6 +1375,7 @@ impl NetTask {
             forward_request_stream.boxed(),
             mainchain_task_event_stream.boxed(),
             new_tip_ready_stream.boxed(),
+            payload_request_stream.boxed(),
             peer_info_stream.boxed(),
             reconnect_peer_stream.boxed(),
         ]);
@@ -1136,8 +1395,14 @@ impl NetTask {
         // Backoff state for peers that this node dialed
         let mut reconnect_backoff =
             HashMap::<PeerAddress, ReconnectBackoff>::new();
+        let mut name_sync = NameSync::default();
         while let Some(mailbox_item) = mailbox_stream.next().await {
             tracing::trace!(?mailbox_item, "received new mailbox item");
+            let poll_name_sync = !matches!(
+                mailbox_item,
+                MailboxItem::ReconnectPeer(_)
+                    | MailboxItem::ForwardMainchainTaskRequest(..)
+            );
             match mailbox_item {
                 MailboxItem::AcceptConnection(res) => match res {
                     // We received a connection new incoming network connection, but no peer
@@ -1217,6 +1482,7 @@ impl NetTask {
                             &self.ctxt.archive,
                             &self.ctxt.net.batch_verification_ctxt,
                             &self.ctxt.mempool,
+                            &self.ctxt.net.payloads,
                             &self.ctxt.state,
                             #[cfg(feature = "zmq")]
                             &self.ctxt.zmq_pub_handler,
@@ -1247,12 +1513,20 @@ impl NetTask {
                             .map_err(|_| Error::SendReorgResultOneshot)?;
                     }
                 }
+                MailboxItem::PayloadRequest(request) => {
+                    Self::handle_payload_request(
+                        &self.ctxt,
+                        &mut name_sync,
+                        request,
+                    )
+                }
                 MailboxItem::PeerInfo(None) => {
                     return Err(Error::PeerInfoRxClosed);
                 }
                 MailboxItem::PeerInfo(Some((addr, None))) => {
                     // peer connection is closed, remove it
                     tracing::warn!(%addr, "Connection to peer closed");
+                    name_sync.peers.remove(&addr);
                     let () = self.ctxt.net.remove_active_peer(addr);
                 }
                 MailboxItem::PeerInfo(Some((addr, Some(peer_info)))) => {
@@ -1365,7 +1639,24 @@ impl NetTask {
                                 .env
                                 .write_txn()
                                 .map_err(EnvError::from)?;
-                            self.ctxt.mempool.put(&mut rwtxn, &new_tx)?;
+                            match self.ctxt.mempool.put(&mut rwtxn, &new_tx) {
+                                Ok(()) => (),
+                                // Several peers can send the same transaction,
+                                // or transactions that conflict
+                                Err(
+                                    err @ (mempool::Error::NameOpWaiting {
+                                        ..
+                                    }
+                                    | mempool::Error::UtxoDoubleSpent),
+                                ) => {
+                                    tracing::debug!(
+                                        %addr,
+                                        "ignoring transaction from peer: {err}"
+                                    );
+                                    continue;
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
                             rwtxn.commit().map_err(RwTxnError::from)?;
                             // broadcast
                             let () = self
@@ -1373,8 +1664,36 @@ impl NetTask {
                                 .net
                                 .push_tx(HashSet::from_iter([addr]), &new_tx);
                         }
+                        PeerConnectionInfo::NewNameData(data) => {
+                            let new = task::block_in_place(|| {
+                                Self::store_name_data(
+                                    &self.ctxt,
+                                    false,
+                                    vec![*data],
+                                )
+                            })?;
+                            // Pass it on
+                            for data in new {
+                                let request: PeerRequest =
+                                    peer_message::PushNameDataRequest {
+                                        data,
+                                        sequence: name_sync.next_sequence(),
+                                    }
+                                    .into();
+                                self.ctxt.net.push_request(
+                                    &HashSet::from([addr]),
+                                    &request,
+                                );
+                            }
+                        }
+                        PeerConnectionInfo::PeerLevel(level) => {
+                            name_sync.set_level(addr, level);
+                        }
                         PeerConnectionInfo::Response(boxed) => {
                             let (resp, req) = *boxed;
+                            if matches!(req, PeerRequest::GetNameData(_)) {
+                                name_sync.response_received(addr);
+                            }
                             tracing::trace!(
                                 resp = format!("{resp:#?}"),
                                 req = format!("{req:#?}"),
@@ -1411,6 +1730,9 @@ impl NetTask {
                     }
                 }
             }
+            if poll_name_sync {
+                task::block_in_place(|| name_sync.poll(&self.ctxt))?;
+            }
         }
         Ok(())
     }
@@ -1428,6 +1750,7 @@ pub(super) struct NetTaskHandle {
     /// An optional oneshot sender can be used receive the result of attempting
     /// to reorg to the new tip, on the corresponding oneshot receiver.
     new_tip_ready_tx: UnboundedSender<NewTipReadyMessage>,
+    payload_request_tx: UnboundedSender<PayloadRequest>,
 }
 
 impl NetTaskHandle {
@@ -1464,8 +1787,10 @@ impl NetTaskHandle {
             forward_mainchain_task_request_rx,
         ) = mpsc::unbounded();
         let (new_tip_ready_tx, new_tip_ready_rx) = mpsc::unbounded();
+        let (payload_request_tx, payload_request_rx) = mpsc::unbounded();
         let task = NetTask {
             ctxt,
+            payload_request_rx,
             forward_mainchain_task_request_tx,
             forward_mainchain_task_request_rx,
             mainchain_task_event_rx,
@@ -1478,6 +1803,13 @@ impl NetTaskHandle {
         NetTaskHandle {
             task: Arc::new(task),
             new_tip_ready_tx,
+            payload_request_tx,
+        }
+    }
+
+    pub fn request_payloads(&self, request: PayloadRequest) {
+        if self.payload_request_tx.unbounded_send(request).is_err() {
+            tracing::error!("net task stopped, payload request ignored");
         }
     }
 

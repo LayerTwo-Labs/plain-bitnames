@@ -17,6 +17,7 @@ use tokio::{spawn, task::JoinHandle, time::Duration};
 
 use crate::{
     archive::Archive,
+    payloads::{NameData, NodeLevel, PayloadStore},
     state::State,
     types::{
         AuthorizedTransaction, Hash, Tip, Version,
@@ -75,14 +76,15 @@ pub struct TipInfo {
 pub struct PeerState {
     tip_info: Option<TipInfo>,
     version: Version,
+    /// Which tables the peer keeps
+    level: NodeLevel,
 }
 
 /// Oldest peer version that follows the same consensus rules as this node.
-/// 0.21.0-alpha changed BatchIcann registration consensus rules,
-/// so chains from older peers do not validate.
+/// 0.22.0 started a new chain.
 pub const MIN_PEER_VERSION: Version = Version {
     major: 0,
-    minor: 21,
+    minor: 22,
     patch: 0,
 };
 
@@ -133,6 +135,10 @@ pub enum Info {
     /// New tip ready (body and header exist in archive, BMM verified)
     NewTipReady(Tip),
     NewTransaction(AuthorizedTransaction),
+    /// The peer announced a plaintext name or a payload
+    NewNameData(Box<NameData>),
+    /// The peer told which tables it keeps
+    PeerLevel(NodeLevel),
     Response(Box<(ResponseMessage, Request)>),
 }
 
@@ -375,6 +381,7 @@ pub struct ConnectionContext {
     pub archive: Archive,
     pub batch_verification_ctxt: BatchVerificationContext,
     pub magic_bytes: message::MagicBytes,
+    pub payloads: PayloadStore,
     pub resolved_address: ResolvedPeerAddress,
     pub state: State,
 }

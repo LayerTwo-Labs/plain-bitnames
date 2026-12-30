@@ -16,6 +16,7 @@ use crate::{
     archive::{self, Archive},
     mempool::{self, MemPool},
     net::{DialKnownPeersHandle, Net},
+    payloads::{NameData, NodeLevel, PayloadStore},
     state::{self, OwnerSet, State},
     types::{
         AmountOverflowError, Authorized, AuthorizedTransaction, BitName,
@@ -36,9 +37,9 @@ pub use error::Error;
 mod mainchain_task;
 use mainchain_task::MainchainTaskHandle;
 mod net_task;
-use net_task::NetTaskHandle;
 #[cfg(feature = "zmq")]
 use net_task::ZmqPubHandler;
+use net_task::{NetTaskHandle, PayloadRequest};
 
 pub type FilledTransactionWithPosition =
     (Authorized<FilledTransaction>, Option<TxIn>);
@@ -49,6 +50,8 @@ pub struct Config {
     pub bind_addr: SocketAddr,
     pub magic_bytes_override: Option<crate::net::peer_message::MagicBytes>,
     pub network: Network,
+    /// Which tables to keep. `None` keeps the level from the last run.
+    pub node_level: Option<NodeLevel>,
     pub add_peers: HashSet<PeerAddress>,
     pub server_names: HashSet<String>,
     #[cfg(feature = "zmq")]
@@ -128,6 +131,20 @@ struct TaskHandles {
     net: NetTaskHandle,
 }
 
+/// Change which tables a node keeps
+fn set_level(
+    rwtxn: &mut sneed::RwTxn<'_>,
+    payloads: &PayloadStore,
+    state: &State,
+    network: Network,
+    level: NodeLevel,
+) -> Result<(), Error> {
+    const CHUNK: u32 = 1 << 12;
+    payloads.set_level(rwtxn, network, level, |rotxn, start| {
+        Ok(state.names().view(rotxn).rows_from(start, CHUNK)?)
+    })
+}
+
 #[derive(Clone)]
 pub struct Node<MainchainTransport = Channel> {
     archive: Archive,
@@ -138,6 +155,7 @@ pub struct Node<MainchainTransport = Channel> {
     env: sneed::Env<heed::WithoutTls>,
     mempool: MemPool,
     net: Net,
+    network: Network,
     state: State,
     task_handles: TaskHandles,
     #[cfg(feature = "zmq")]
@@ -171,6 +189,7 @@ where
             bind_addr,
             magic_bytes_override,
             network,
+            node_level,
             add_peers,
             server_names,
             #[cfg(feature = "zmq")]
@@ -188,6 +207,7 @@ where
                     Archive::NUM_DBS
                         + MemPool::NUM_DBS
                         + Net::NUM_DBS
+                        + PayloadStore::NUM_DBS
                         + State::NUM_DBS,
                 );
             // Apply LMDB "fast" flags consistent with our benchmark setup:
@@ -218,6 +238,17 @@ where
         let zmq_pub_handler = Arc::new(ZmqPubHandler::new(zmq_addr).await?);
         let archive = Archive::new(&env)?;
         let mempool = MemPool::new(&env)?;
+        let payloads = {
+            let mut rwtxn = env.write_txn()?;
+            let payloads = PayloadStore::new(&env, &mut rwtxn)?;
+            let level = match node_level {
+                Some(level) => level,
+                None => payloads.level(&rwtxn)?,
+            };
+            set_level(&mut rwtxn, &payloads, &state, network, level)?;
+            rwtxn.commit().map_err(RwTxnError::from)?;
+            payloads
+        };
         let (mainchain_task_handle, mainchain_task_event_rx) =
             MainchainTaskHandle::new(
                 env.clone(),
@@ -233,6 +264,7 @@ where
             batch_verification_ctxt,
             magic_bytes_override,
             network,
+            payloads,
             state.clone(),
             bind_addr,
             add_peers,
@@ -268,6 +300,7 @@ where
             env,
             mempool,
             net,
+            network,
             state,
             task_handles,
             #[cfg(feature = "zmq")]
@@ -324,6 +357,7 @@ where
                     &mut rwtxn,
                     &self.archive,
                     &self.mempool,
+                    &self.net.payloads,
                     &self.state,
                 )?;
             }
@@ -404,6 +438,77 @@ where
         self.with_names(|names, _| {
             Ok(names.row_by_name(name_hash)?.map(|row| row.id))
         })
+    }
+
+    /// Which tables this node keeps
+    pub fn level(&self) -> Result<NodeLevel, Error> {
+        let rotxn = self.env.read_txn()?;
+        Ok(self.net.payloads.level(&rotxn)?)
+    }
+
+    /// Change which tables this node keeps. Peers are asked for what is
+    /// missing.
+    pub fn set_level(&self, level: NodeLevel) -> Result<(), Error> {
+        let mut rwtxn = self.env.write_txn()?;
+        set_level(
+            &mut rwtxn,
+            &self.net.payloads,
+            &self.state,
+            self.network,
+            level,
+        )?;
+        rwtxn.commit().map_err(RwTxnError::from)?;
+        self.task_handles
+            .net
+            .request_payloads(PayloadRequest::Rescan);
+        Ok(())
+    }
+
+    /// The plaintext name and payloads of a BitName, as far as this node has
+    /// them
+    pub fn name_data(&self, id: BitNameSeqId) -> Result<NameData, Error> {
+        let rotxn = self.env.read_txn()?;
+        let row = self.state.names().view(&rotxn).get_row(id)?;
+        Ok(self.net.payloads.get(&rotxn, &row)?)
+    }
+
+    /// Ask peers for a plaintext name and its payloads
+    pub fn fetch_name_data(&self, id: BitNameSeqId) {
+        self.task_handles
+            .net
+            .request_payloads(PayloadRequest::Fetch(id));
+    }
+
+    /// Store a plaintext name or payloads, and send them to peers. Returns
+    /// `false` if this node already had them, or if table 1 and waiting
+    /// transactions don't prove them.
+    pub fn publish_name_data(&self, data: &NameData) -> Result<bool, Error> {
+        let added = {
+            let mut rwtxn = self.env.write_txn()?;
+            let main_height = self
+                .archive
+                .side_tips()
+                .get_mainchain_tip(&rwtxn)
+                .map_err(archive::Error::from)?
+                .tip_info
+                .map_or(0, |info| info.height);
+            let row = self.state.names().view(&rwtxn).get_row(data.id)?;
+            let waiting_hash =
+                self.mempool.waiting_payload_hash(&rwtxn, data.id)?;
+            let added = self.net.payloads.add(
+                &mut rwtxn,
+                &row,
+                waiting_hash,
+                data,
+                main_height,
+            )?;
+            rwtxn.commit().map_err(RwTxnError::from)?;
+            added
+        };
+        self.task_handles
+            .net
+            .request_payloads(PayloadRequest::Announce(data.clone()));
+        Ok(added)
     }
 
     pub fn submit_transaction(
