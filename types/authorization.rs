@@ -13,7 +13,7 @@ use utoipa::ToSchema;
 pub use frost_ristretto255::rand_core;
 
 use crate::{
-    Address, AuthorizedTransaction, Body, GetAddress, Transaction, error,
+    Address, AuthorizedTransaction, GetAddress, Transaction, error,
     util::borsh::serialize as borsh_serialize,
 };
 
@@ -269,78 +269,34 @@ fn tx_msg_canonical(tx: &Transaction) -> borsh::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-pub fn verify_authorized_transaction(
-    ctxt: &BatchVerificationContext,
-    transaction: &AuthorizedTransaction,
-) -> Result<(), Error> {
-    let verifications_required = &transaction.transaction.inputs.len();
-    match transaction.authorizations.len().cmp(verifications_required) {
-        std::cmp::Ordering::Less => return Err(Error::NotEnoughAuthorizations),
-        std::cmp::Ordering::Equal => (),
-        std::cmp::Ordering::Greater => {
-            return Err(Error::TooManyAuthorizations);
-        }
-    }
-    if *verifications_required == 0 {
-        return Ok(());
-    }
-    let mut batch_verifier = ctxt.verifier();
-    let tx_msg_canonical = tx_msg_canonical(&transaction.transaction)?;
-    for auth in &transaction.authorizations {
-        let Authorization {
-            verifying_key,
-            signature,
-        } = auth;
-        batch_verifier = batch_verifier.queue_item(
-            *verifying_key,
-            *signature,
-            &tx_msg_canonical,
-        )?;
-    }
-    let () = batch_verifier.verify()?;
-    Ok(())
+/// A signature over a transaction that has to be checked
+#[derive(Clone, Copy, Debug)]
+pub struct SignatureCheck {
+    pub verifying_key: VerifyingKey,
+    pub signature: Signature,
+    /// Index of the signed transaction
+    pub tx_index: usize,
 }
 
-pub fn verify_authorizations(
+/// Check signatures over transactions in batches
+pub fn verify_signatures(
     ctxt: &BatchVerificationContext,
-    body: &Body,
+    transactions: &[&Transaction],
+    checks: &[SignatureCheck],
 ) -> Result<(), Error> {
-    let verifications_required =
-        body.transactions.par_iter().map(|tx| tx.inputs.len()).sum();
-    match body.authorizations.len().cmp(&verifications_required) {
-        std::cmp::Ordering::Less => return Err(Error::NotEnoughAuthorizations),
-        std::cmp::Ordering::Equal => (),
-        std::cmp::Ordering::Greater => {
-            return Err(Error::TooManyAuthorizations);
-        }
-    }
-    if verifications_required == 0 {
-        return Ok(());
-    }
-    // pairs of serialized txs, and the number of inputs
-    let serialized_transactions_inputs: Vec<(Vec<u8>, usize)> = body
-        .transactions
+    let messages: Vec<Vec<u8>> = transactions
         .par_iter()
-        .map(|tx| Ok((tx_msg_canonical(tx)?, tx.inputs.len())))
+        .map(|tx| Ok(tx_msg_canonical(tx)?))
         .collect::<Result<_, Error>>()?;
-    let messages =
-        serialized_transactions_inputs
-            .iter()
-            .flat_map(|(tx, n_inputs)| {
-                std::iter::repeat_n(tx.as_slice(), *n_inputs)
-            });
-    let pairs = body.authorizations.iter().zip(messages).collect::<Vec<_>>();
-    assert_eq!(pairs.len(), body.authorizations.len());
     const CHUNK_SIZE: usize = 1 << 14;
-    pairs.par_chunks(CHUNK_SIZE).try_for_each(|chunk| {
+    checks.par_chunks(CHUNK_SIZE).try_for_each(|chunk| {
         let mut batch_verifier = ctxt.verifier();
-        for (auth, msg) in chunk {
-            let Authorization {
-                verifying_key,
-                signature,
-            } = auth;
-            batch_verifier =
-                batch_verifier.queue_item(*verifying_key, *signature, msg)?;
+        for check in chunk {
+            batch_verifier = batch_verifier.queue_item(
+                check.verifying_key,
+                check.signature,
+                &messages[check.tx_index],
+            )?;
         }
         batch_verifier.verify()
     })?;
@@ -415,6 +371,7 @@ where
     }
     Ok(AuthorizedTransaction {
         authorizations,
+        name_signatures: Vec::new(),
         transaction,
     })
 }

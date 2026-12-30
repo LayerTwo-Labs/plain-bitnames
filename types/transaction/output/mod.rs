@@ -5,7 +5,7 @@ use utoipa::ToSchema;
 use crate::{
     GetValue,
     address::Address,
-    hashes::{BitName, Hash, Txid},
+    hashes::{Hash, Txid},
     transaction::outpoint::OutPoint,
     util,
 };
@@ -14,6 +14,8 @@ mod content;
 pub use content::{
     BitcoinContent, Content, Filled as FilledContent, WithdrawalContent,
 };
+mod owner;
+pub use owner::{CoinOwner, CoinVersion};
 
 #[derive(
     BorshSerialize,
@@ -26,20 +28,24 @@ pub use content::{
     ToSchema,
 )]
 pub struct Output {
-    #[serde(with = "util::serde::display_fromstr_human_readable")]
-    pub address: Address,
+    pub owner: CoinOwner,
     pub content: Content,
     #[serde(with = "util::serde::hexstr_human_readable")]
     pub memo: Vec<u8>,
 }
 
 impl Output {
-    pub fn new(address: Address, content: Content) -> Self {
+    pub fn new(owner: impl Into<CoinOwner>, content: Content) -> Self {
         Self {
-            address,
+            owner: owner.into(),
             content,
             memo: Vec::new(),
         }
+    }
+
+    /// Address of the owner, unless a BitName owns this output
+    pub fn address(&self) -> Option<Address> {
+        self.owner.address()
     }
 
     /// Canonical size in bytes. The canonical encoding is used for hashing,
@@ -47,11 +53,6 @@ impl Output {
     #[inline(always)]
     pub(crate) fn canonical_size(&self) -> borsh::io::Result<u64> {
         borsh::object_length(self).map(|size| size as u64)
-    }
-
-    /// true if the output content corresponds to a BitName
-    pub fn is_bitname(&self) -> bool {
-        self.content.is_bitname()
     }
 
     /// true if the output content corresponds to a reservation
@@ -63,7 +64,7 @@ impl Output {
     pub fn is_value(&self) -> bool {
         match self.content {
             Content::Bitcoin(_) | Content::Withdrawal { .. } => true,
-            Content::BitName | Content::BitNameReservation => false,
+            Content::BitNameReservation => false,
         }
     }
 }
@@ -78,8 +79,7 @@ impl GetValue for Output {
 /// Representation of output that includes asset type
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 pub struct FilledOutput {
-    #[serde(with = "util::serde::display_fromstr_human_readable")]
-    pub address: Address,
+    pub owner: CoinOwner,
     pub content: FilledContent,
     #[serde(with = "util::serde::hexstr_human_readable")]
     pub memo: Vec<u8>,
@@ -88,9 +88,9 @@ pub struct FilledOutput {
 impl FilledOutput {
     /// construct a new filled output
     #[inline(always)]
-    pub fn new(address: Address, content: FilledContent) -> Self {
+    pub fn new(owner: impl Into<CoinOwner>, content: FilledContent) -> Self {
         Self {
-            address,
+            owner: owner.into(),
             content,
             memo: Vec::new(),
         }
@@ -99,26 +99,20 @@ impl FilledOutput {
     /// Construct a new Bitcoin value output
     #[inline(always)]
     pub fn new_bitcoin_value(
-        address: Address,
+        owner: impl Into<CoinOwner>,
         amount: bitcoin::Amount,
     ) -> Self {
-        Self::new(address, FilledContent::new_bitcoin_value(amount))
+        Self::new(owner, FilledContent::new_bitcoin_value(amount))
     }
 
-    /// returns the BitName ID (name hash) if the filled output content
-    /// corresponds to a BitName output.
-    pub fn bitname(&self) -> Option<&BitName> {
-        self.content.bitname()
+    /// Address of the owner, unless a BitName owns this output
+    pub fn address(&self) -> Option<Address> {
+        self.owner.address()
     }
 
     /// accessor for content
     pub fn content(&self) -> &FilledContent {
         &self.content
-    }
-
-    /// true if the output content corresponds to a bitname
-    pub fn is_bitname(&self) -> bool {
-        self.content.is_bitname()
     }
 
     /// true if the output content corresponds to a reservation
@@ -142,7 +136,7 @@ impl FilledOutput {
 impl From<FilledOutput> for Output {
     fn from(filled: FilledOutput) -> Self {
         Self {
-            address: filled.address,
+            owner: filled.owner,
             content: filled.content.into(),
             memo: filled.memo,
         }

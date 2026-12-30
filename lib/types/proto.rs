@@ -448,12 +448,12 @@ pub mod mainchain {
         fn try_from(
             output: generated::deposit::Output,
         ) -> Result<Self, Self::Error> {
-            use crate::types::Address;
+            use crate::types::{Address, CoinOwner};
             let generated::deposit::Output {
                 address,
                 value_sats,
             } = output;
-            let address = 'address: {
+            let owner = 'owner: {
                 // It is wrong to assume that the address is valid UTF8.
                 // In the case that it is not valid UTF8, the deposit should be
                 // ignored.
@@ -476,17 +476,17 @@ pub mod mainchain {
                                     const_hex::encode(address_bytes),
                                 "Ignoring invalid deposit address"
                             );
-                            break 'address Address::ALL_ZEROS;
+                            break 'owner Address::ALL_ZEROS.into();
                         }
                     };
-                match <Address as std::str::FromStr>::from_str(address_utf8) {
-                    Ok(address) => address,
+                match address_utf8.parse::<CoinOwner>() {
+                    Ok(owner) => owner,
                     Err(_) => {
                         tracing::warn!(
                             address_utf8,
                             "Ignoring invalid deposit address"
                         );
-                        Address::ALL_ZEROS
+                        Address::ALL_ZEROS.into()
                     }
                 }
             };
@@ -498,7 +498,7 @@ pub mod mainchain {
                 })
                 .map(bitcoin::Amount::from_sat)?;
             Ok(Self {
-                address,
+                owner,
                 memo: Vec::new(),
                 content: FilledOutputContent::Bitcoin(BitcoinOutputContent(
                     value,

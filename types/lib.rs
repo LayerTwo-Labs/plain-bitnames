@@ -13,9 +13,7 @@ pub use address::Address;
 pub mod authorization;
 pub use authorization::Authorization;
 pub mod bitname_data;
-pub use bitname_data::{
-    BitNameData, BitNameDataUpdates, MutableBitNameData, Update,
-};
+pub use bitname_data::XPublicKey;
 pub mod bitname_seq_id;
 pub use bitname_seq_id::BitNameSeqId;
 pub mod block;
@@ -37,16 +35,17 @@ pub use hashes::{
 };
 pub mod keys;
 pub use keys::PublicKey;
+pub mod name;
 pub mod net;
 pub use nonempty;
 pub mod schema;
 pub mod state;
 pub mod transaction;
 pub use transaction::{
-    Authorized, AuthorizedTransaction, BatchIcannRegistrationData,
-    BitcoinOutputContent, FilledOutput, FilledOutputContent, FilledTransaction,
-    InPoint, OutPoint, OutPointKey, Output, OutputContent, PointedOutput,
-    SpentOutput, Transaction, TransactionData, TxData, WithdrawalOutputContent,
+    Authorized, AuthorizedTransaction, BitcoinOutputContent, CoinOwner,
+    CoinVersion, FilledOutput, FilledOutputContent, FilledTransaction, InPoint,
+    OutPoint, OutPointKey, Output, OutputContent, PointedOutput, SpentOutput,
+    Transaction, TransactionData, TxData, WithdrawalOutputContent,
 };
 mod util;
 pub mod wallet;

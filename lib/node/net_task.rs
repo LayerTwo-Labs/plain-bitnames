@@ -24,7 +24,7 @@ use tokio_stream::StreamNotifyClose;
 
 use crate::{
     archive::{self, Archive},
-    mempool::MemPool,
+    mempool::{self, MemPool},
     net::{
         self, Net, PeerConnectionInfo, PeerConnectionMessage, PeerInfoRx,
         PeerRequest, PeerResponse, PeerStateId, error::peer::Recoverable as _,
@@ -168,6 +168,35 @@ fn connect_tip_(
     for transaction in &body.transactions {
         let () = mempool.delete(rwtxn, transaction.txid())?;
     }
+    recheck_name_ops(rwtxn, mempool, state, prev_main_height)?;
+    Ok(())
+}
+
+/// Drop waiting transactions that depend on BitNames and became invalid,
+/// because a name's status or keys changed
+fn recheck_name_ops(
+    rwtxn: &mut RwTxn<'_>,
+    mempool: &MemPool,
+    state: &State,
+    main_height: u32,
+) -> Result<(), Error> {
+    let mut invalid = Vec::new();
+    for tx in mempool.take_all(rwtxn)? {
+        if tx.transaction.name_op().is_none()
+            && tx.transaction.approvals.is_empty()
+        {
+            continue;
+        }
+        // Signatures were checked when the transaction was added
+        if let Err(err) = state.begin_block(rwtxn, main_height)?.apply(&tx) {
+            let txid = tx.transaction.txid();
+            tracing::debug!(%txid, "dropping a waiting transaction: {err}");
+            invalid.push(txid);
+        }
+    }
+    for txid in invalid {
+        mempool.delete(rwtxn, txid)?;
+    }
     Ok(())
 }
 
@@ -218,7 +247,20 @@ pub(in crate::node) fn disconnect_tip_(
     let () = state.disconnect_two_way_peg_data(rwtxn, &two_way_peg_data)?;
     let () = state.disconnect_tip_header(rwtxn, &tip_header)?;
     for transaction in tip_body.authorized_transactions().iter().rev() {
-        mempool.put(rwtxn, transaction)?;
+        match mempool.put(rwtxn, transaction) {
+            Ok(()) => (),
+            // Another transaction took its place in the meantime
+            Err(
+                err @ (mempool::Error::NameOpWaiting { .. }
+                | mempool::Error::UtxoDoubleSpent),
+            ) => {
+                tracing::debug!(
+                    txid = %transaction.transaction.txid(),
+                    "not returning a transaction to the mempool: {err}"
+                );
+            }
+            Err(err) => return Err(err.into()),
+        }
     }
     Ok(())
 }

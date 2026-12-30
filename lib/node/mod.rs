@@ -16,10 +16,10 @@ use crate::{
     archive::{self, Archive},
     mempool::{self, MemPool},
     net::{DialKnownPeersHandle, Net},
-    state::{self, State},
+    state::{self, OwnerSet, State},
     types::{
-        Address, AmountOverflowError, Authorized, AuthorizedTransaction,
-        BitName, BitNameData, Block, BlockHash, BmmResult, Body, FilledOutput,
+        AmountOverflowError, Authorized, AuthorizedTransaction, BitName,
+        BitNameSeqId, Block, BlockHash, BmmResult, Body, FilledOutput,
         FilledTransaction, Header, M6id, Network, OutPoint, OutPointKey,
         SpentOutput, Tip, Transaction, TxIn, Txid, WithdrawalBundle,
         WithdrawalBundleStatus,
@@ -183,7 +183,7 @@ where
             let mut env_open_opts =
                 heed::EnvOpenOptions::new().read_txn_without_tls();
             env_open_opts
-                .map_size(128 * 1024 * 1024 * 1024) // 128 GB
+                .map_size(1024 * 1024 * 1024 * 1024) // 1 TB
                 .max_dbs(
                     Archive::NUM_DBS
                         + MemPool::NUM_DBS
@@ -379,62 +379,31 @@ where
         Ok(self.archive.is_descendant(&rotxn, ancestor, descendant)?)
     }
 
-    /// List all BitNames and their current data
-    pub fn bitnames(&self) -> Result<Vec<(BitName, BitNameData)>, Error> {
+    /// Read the BitNames as they are after the last block. `f` also receives the
+    /// mainchain height that their states are shown at.
+    pub fn with_names<F, T>(&self, f: F) -> Result<T, Error>
+    where
+        F: FnOnce(&state::names::Session<'_>, u32) -> Result<T, state::Error>,
+    {
         let rotxn = self.env.read_txn()?;
-        let res = self
-            .state
-            .bitnames()
-            .bitnames()
-            .iter(&rotxn)
-            .map_err(state::Error::from)?
-            .map_err(state::Error::from)
-            .map(|(bitname, bitname_data)| {
-                Ok((bitname, bitname_data.current()))
-            })
-            .collect()?;
-        Ok(res)
+        let main_height = self
+            .archive
+            .side_tips()
+            .get_mainchain_tip(&rotxn)
+            .map_err(archive::Error::from)?
+            .tip_info
+            .map_or(0, |info| info.height);
+        Ok(f(&self.state.names().view(&rotxn), main_height)?)
     }
 
-    /** Resolve bitname data at the specified block height.
-     * Returns an error if it does not exist.rror if it does not exist. */
-    pub fn get_bitname_data_at_block_height(
+    /// Find a BitName by the hash of its name
+    pub fn find_name(
         &self,
-        bitname: &BitName,
-        height: u32,
-    ) -> Result<BitNameData, Error> {
-        let rotxn = self.env.read_txn()?;
-        Ok(self
-            .state
-            .bitnames()
-            .get_bitname_data_at_block_height(&rotxn, bitname, height)
-            .map_err(state::Error::BitName)?)
-    }
-
-    /// resolve current bitname data, if it exists
-    pub fn try_get_current_bitname_data(
-        &self,
-        bitname: &BitName,
-    ) -> Result<Option<BitNameData>, Error> {
-        let rotxn = self.env.read_txn()?;
-        Ok(self
-            .state
-            .bitnames()
-            .try_get_current_bitname_data(&rotxn, bitname)
-            .map_err(state::Error::BitName)?)
-    }
-
-    /// Resolve current bitname data. Returns an error if it does not exist.
-    pub fn get_current_bitname_data(
-        &self,
-        bitname: &BitName,
-    ) -> Result<BitNameData, Error> {
-        let rotxn = self.env.read_txn()?;
-        Ok(self
-            .state
-            .bitnames()
-            .get_current_bitname_data(&rotxn, bitname)
-            .map_err(state::Error::BitName)?)
+        name_hash: &BitName,
+    ) -> Result<Option<BitNameSeqId>, Error> {
+        self.with_names(|names, _| {
+            Ok(names.row_by_name(name_hash)?.map(|row| row.id))
+        })
     }
 
     pub fn submit_transaction(
@@ -508,24 +477,24 @@ where
         Ok(spent)
     }
 
-    pub fn get_stxos_by_addresses(
+    pub fn get_stxos_by_owners(
         &self,
-        addresses: &HashSet<Address>,
+        owners: &OwnerSet,
     ) -> Result<HashMap<OutPoint, SpentOutput>, Error> {
         let rotxn = self.env.read_txn()?;
         let stxos = self
             .state
-            .get_stxos_by_addresses(&rotxn, addresses)
+            .get_stxos_by_owners(&rotxn, owners)
             .map_err(DbError::from)?;
         Ok(stxos)
     }
 
-    pub fn get_utxos_by_addresses(
+    pub fn get_utxos_by_owners(
         &self,
-        addresses: &HashSet<Address>,
+        owners: &OwnerSet,
     ) -> Result<HashMap<OutPoint, FilledOutput>, Error> {
         let rotxn = self.env.read_txn()?;
-        let utxos = self.state.get_utxos_by_addresses(&rotxn, addresses)?;
+        let utxos = self.state.get_utxos_by_owners(&rotxn, owners)?;
         Ok(utxos)
     }
 
@@ -641,9 +610,7 @@ where
     {
         let mut rwtxn = self.env.write_txn()?;
         let transactions = self.mempool.take(&rwtxn, number)?;
-        let mut fee = bitcoin::Amount::ZERO;
-        let mut returned_transactions = vec![];
-        let mut in_block = state::InBlockState::default();
+        let mut candidates = vec![];
         let main_tip_height = {
             let main_tip = self
                 .archive
@@ -671,18 +638,29 @@ where
             let filled_transaction = self
                 .state
                 .fill_authorized_transaction(&rwtxn, transaction)?;
-            let Ok(tx_fee) = self.state.validate_and_apply_in_block(
-                &rwtxn,
-                main_tip_height,
-                &filled_transaction.transaction,
-                &mut in_block,
-            ) else {
-                // Conflicts with an earlier transaction selected for this
-                // block; skip without deleting from the mempool.
-                continue;
-            };
-            fee = fee.checked_add(tx_fee).ok_or(AmountOverflowError)?;
-            returned_transactions.push(filled_transaction);
+            candidates.push(filled_transaction);
+        }
+        let mut fee = bitcoin::Amount::ZERO;
+        let mut returned_transactions = vec![];
+        {
+            let mut validator =
+                self.state.begin_block(&rwtxn, main_tip_height)?;
+            for transaction in candidates {
+                let authorized = AuthorizedTransaction {
+                    transaction: transaction.transaction.transaction.clone(),
+                    authorizations: transaction.authorizations.clone(),
+                    name_signatures: transaction.name_signatures.clone(),
+                };
+                let Ok(validated) = validator.apply(&authorized) else {
+                    // Conflicts with an earlier transaction selected for this
+                    // block; skip without deleting from the mempool.
+                    continue;
+                };
+                fee = fee
+                    .checked_add(validated.fee)
+                    .ok_or(AmountOverflowError)?;
+                returned_transactions.push(transaction);
+            }
         }
         rwtxn.commit().map_err(RwTxnError::from)?;
         Ok((returned_transactions, fee))
@@ -755,6 +733,7 @@ where
             let auth_tx = Authorized {
                 transaction: filled_tx,
                 authorizations: auth_tx.authorizations,
+                name_signatures: auth_tx.name_signatures,
             };
             let txin = TxIn { block_hash, idx };
             let res = (auth_tx, Some(txin));

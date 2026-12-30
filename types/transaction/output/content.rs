@@ -227,7 +227,6 @@ mod content {
                     $(#[$bitcoin_attr])*
                 )?
                 Bitcoin(super::BitcoinContent),
-                BitName,
                 BitNameReservation,
                 Withdrawal(super::WithdrawalContent),
             }
@@ -268,11 +267,6 @@ mod content {
             matches!(self, Self::Bitcoin(_))
         }
 
-        /// true if the output content corresponds to a BitName
-        pub fn is_bitname(&self) -> bool {
-            matches!(self, Self::BitName)
-        }
-
         /// true if the output content corresponds to a reservation
         pub fn is_reservation(&self) -> bool {
             matches!(self, Self::BitNameReservation)
@@ -293,7 +287,6 @@ mod content {
         fn from(repr: DefaultRepr) -> Self {
             match repr {
                 DefaultRepr::Bitcoin(value) => Self::Bitcoin(value),
-                DefaultRepr::BitName => Self::BitName,
                 DefaultRepr::BitNameReservation => Self::BitNameReservation,
                 DefaultRepr::Withdrawal(withdrawal) => {
                     Self::Withdrawal(withdrawal)
@@ -306,7 +299,6 @@ mod content {
         fn from(repr: HumanReadableRepr) -> Self {
             match repr {
                 HumanReadableRepr::Bitcoin(value) => Self::Bitcoin(value),
-                HumanReadableRepr::BitName => Self::BitName,
                 HumanReadableRepr::BitNameReservation => {
                     Self::BitNameReservation
                 }
@@ -321,7 +313,6 @@ mod content {
         fn from(content: Content) -> Self {
             match content {
                 Content::Bitcoin(value) => Self::Bitcoin(value),
-                Content::BitName => Self::BitName,
                 Content::BitNameReservation => Self::BitNameReservation,
                 Content::Withdrawal(withdrawal) => Self::Withdrawal(withdrawal),
             }
@@ -332,7 +323,6 @@ mod content {
         fn from(content: Content) -> Self {
             match content {
                 Content::Bitcoin(value) => Self::Bitcoin(value),
-                Content::BitName => Self::BitName,
                 Content::BitNameReservation => Self::BitNameReservation,
                 Content::Withdrawal(withdrawal) => Self::Withdrawal(withdrawal),
             }
@@ -378,9 +368,7 @@ mod content {
         fn get_value(&self) -> bitcoin::Amount {
             match self {
                 Self::Bitcoin(value) => value.0,
-                Self::BitName | Self::BitNameReservation => {
-                    bitcoin::Amount::ZERO
-                }
+                Self::BitNameReservation => bitcoin::Amount::ZERO,
                 Self::Withdrawal(withdrawal) => withdrawal.get_value(),
             }
         }
@@ -393,7 +381,7 @@ mod filled {
     use utoipa::{PartialSchema, ToSchema};
 
     use crate::{
-        hashes::{BitName, Hash, Txid},
+        hashes::{Hash, Txid},
         transaction::output::content::{
             BitcoinContent, Content, WithdrawalContent,
         },
@@ -423,7 +411,6 @@ mod filled {
                 )?
                 Bitcoin(BitcoinContent),
                 BitcoinWithdrawal(WithdrawalContent),
-                BitName(BitName),
                 /// Reservation txid and commitment
                 BitNameReservation(
                     crate::Txid,
@@ -474,20 +461,6 @@ mod filled {
             Self::Bitcoin(BitcoinContent(amount))
         }
 
-        /// returns the BitName ID (name hash) if the filled output content
-        /// corresponds to a BitName output.
-        pub fn bitname(&self) -> Option<&BitName> {
-            match self {
-                Self::BitName(name_hash) => Some(name_hash),
-                _ => None,
-            }
-        }
-
-        /// true if the output content corresponds to a bitname
-        pub fn is_bitname(&self) -> bool {
-            matches!(self, Self::BitName(_))
-        }
-
         /// true if the output content corresponds to a reservation
         pub fn is_reservation(&self) -> bool {
             matches!(self, Self::BitNameReservation { .. })
@@ -523,7 +496,6 @@ mod filled {
                 Filled::BitcoinWithdrawal(withdrawal) => {
                     Content::Withdrawal(withdrawal)
                 }
-                Filled::BitName(_) => Content::BitName,
                 Filled::BitNameReservation { .. } => {
                     Content::BitNameReservation
                 }
@@ -538,7 +510,6 @@ mod filled {
                 DefaultRepr::BitcoinWithdrawal(withdrawal) => {
                     Self::BitcoinWithdrawal(withdrawal)
                 }
-                DefaultRepr::BitName(bitname) => Self::BitName(bitname),
                 DefaultRepr::BitNameReservation(txid, commitment) => {
                     Self::BitNameReservation(txid, commitment)
                 }
@@ -553,7 +524,6 @@ mod filled {
                 HumanReadableRepr::BitcoinWithdrawal(withdrawal) => {
                     Self::BitcoinWithdrawal(withdrawal)
                 }
-                HumanReadableRepr::BitName(bitname) => Self::BitName(bitname),
                 HumanReadableRepr::BitNameReservation(txid, commitment) => {
                     Self::BitNameReservation(txid, commitment)
                 }
@@ -568,7 +538,6 @@ mod filled {
                 Filled::BitcoinWithdrawal(withdrawal) => {
                     Self::BitcoinWithdrawal(withdrawal)
                 }
-                Filled::BitName(bitname) => Self::BitName(bitname),
                 Filled::BitNameReservation(txid, commitment) => {
                     Self::BitNameReservation(txid, commitment)
                 }
@@ -583,7 +552,6 @@ mod filled {
                 Filled::BitcoinWithdrawal(withdrawal) => {
                     Self::BitcoinWithdrawal(withdrawal)
                 }
-                Filled::BitName(bitname) => Self::BitName(bitname),
                 Filled::BitNameReservation(txid, commitment) => {
                     Self::BitNameReservation(txid, commitment)
                 }

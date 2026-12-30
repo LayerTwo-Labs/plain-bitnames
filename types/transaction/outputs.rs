@@ -305,7 +305,7 @@ mod test {
                 let mut memo = vec![0; 256];
                 rng.fill_bytes(&mut memo);
                 Output {
-                    address,
+                    owner: address.into(),
                     content,
                     memo,
                 }

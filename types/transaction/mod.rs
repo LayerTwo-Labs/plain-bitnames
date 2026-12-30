@@ -2,18 +2,17 @@ use std::borrow::Borrow;
 
 use bitcoin::amount::CheckedSum;
 use borsh::{self, BorshSerialize};
-use nonempty::NonEmpty;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::{
-    AmountOverflowError, BitNameDataUpdates, ComputeFeeError, GetValue,
-    MutableBitNameData,
+    AmountOverflowError, BitNameSeqId, ComputeFeeError, GetValue,
     authorization::{Authorization, Signature},
     hashes::{
-        self, BitName, Hash, InputsMerkleRoot, M6id, OutputsMerkleRoot,
-        TxMerkleRoot, Txid,
+        self, Hash, InputsMerkleRoot, M6id, OutputsMerkleRoot, TxMerkleRoot,
+        Txid,
     },
+    name::{NameOp, RevealedName},
     util,
 };
 
@@ -23,12 +22,15 @@ pub mod outpoint;
 pub use outpoint::{OutPoint, OutPointKey};
 pub mod output;
 pub use output::{
-    BitcoinContent as BitcoinOutputContent, Content as OutputContent,
-    FilledContent as FilledOutputContent, FilledOutput, Output, PointedOutput,
+    BitcoinContent as BitcoinOutputContent, CoinOwner, CoinVersion,
+    Content as OutputContent, FilledContent as FilledOutputContent,
+    FilledOutput, Output, PointedOutput,
     WithdrawalContent as WithdrawalOutputContent,
 };
 pub mod outputs;
 pub use outputs::Outputs;
+mod partial;
+pub use partial::{NameSignature, PartialTransaction};
 
 /// Reference to a tx input.
 #[derive(
@@ -45,59 +47,8 @@ pub enum InPoint {
     Withdrawal {
         m6id: M6id,
     },
-    /// Implicitly spent by a batch ICANN registration transaction
-    BatchIcann {
-        txid: Txid,
-    },
 }
 
-/// batch icann registration tx payload
-#[derive(BorshSerialize, Clone, Debug, Deserialize, Serialize, ToSchema)]
-pub struct BatchIcannRegistrationData {
-    /// Plaintext names of the bitnames to be registered as ICANN domains
-    #[borsh(serialize_with = "util::borsh::serialize::non_empty")]
-    #[schema(value_type = Vec<String>, min_items = 1)]
-    pub plain_names: NonEmpty<String>,
-    /// Signature over the batch icann registration tx
-    pub signature: Box<Signature>,
-}
-
-impl BatchIcannRegistrationData {
-    /// Iterate over the BitName hashes corresponding to `plain_names`.
-    pub fn name_hashes(&self) -> impl DoubleEndedIterator<Item = BitName> + '_ {
-        self.plain_names.iter().map(|plain_name| {
-            let hash = blake3::hash(plain_name.as_bytes());
-            BitName(Hash::from(hash))
-        })
-    }
-
-    /// Canonical message hash signed by the batch ICANN authorizing key.
-    ///
-    /// Commits to `inputs` (in addition to `outputs` and `plain_names`) for
-    /// replay protection: because batch ICANN transactions must spend at least
-    /// one input UTXO, binding the signature to `inputs` prevents an old batch
-    /// ICANN signature from being replayed later to revert a domain's owner.
-    pub fn msg_hash(
-        inputs: &Inputs<OutPoint>,
-        outputs: &Outputs,
-        plain_names: &NonEmpty<String>,
-    ) -> Hash {
-        #[derive(BorshSerialize)]
-        struct MsgHashComponents<'a> {
-            inputs: &'a Inputs<OutPoint>,
-            outputs: &'a Outputs,
-            #[borsh(serialize_with = "util::borsh::serialize::non_empty")]
-            plain_names: &'a NonEmpty<String>,
-        }
-        hashes::hash(&MsgHashComponents {
-            inputs,
-            outputs,
-            plain_names,
-        })
-    }
-}
-
-#[allow(clippy::enum_variant_names)]
 #[derive(BorshSerialize, Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub enum TransactionData {
     BitNameReservation {
@@ -106,43 +57,11 @@ pub enum TransactionData {
         #[schema(value_type = String)]
         commitment: Hash,
     },
-    BitNameRegistration {
-        /// reveal of the name hash
-        name_hash: BitName,
-        /// reveal of the nonce used for the BitName reservation commitment
-        #[serde(with = "util::serde::hexstr_human_readable")]
-        #[schema(value_type = String)]
-        revealed_nonce: Hash,
-        /// initial BitName data
-        bitname_data: Box<MutableBitNameData>,
-    },
-    BitNameUpdate(Box<BitNameDataUpdates>),
-    BatchIcann(BatchIcannRegistrationData),
+    /// An operation on one BitName
+    BitName(Box<NameOp>),
 }
 
 pub type TxData = TransactionData;
-
-impl TxData {
-    /// true if the tx data corresponds to a reservation
-    pub fn is_registration(&self) -> bool {
-        matches!(self, Self::BitNameRegistration { .. })
-    }
-
-    /// true if the tx data corresponds to a reservation
-    pub fn is_reservation(&self) -> bool {
-        matches!(self, Self::BitNameReservation { .. })
-    }
-
-    /// true if the tx data corresponds to an update
-    pub fn is_update(&self) -> bool {
-        matches!(self, Self::BitNameUpdate(_))
-    }
-
-    /// true if the tx data corresponds to a batch icann registration
-    pub fn is_batch_icann(&self) -> bool {
-        matches!(self, Self::BatchIcann(_))
-    }
-}
 
 #[derive(
     BorshSerialize, Clone, Debug, Default, Deserialize, Serialize, ToSchema,
@@ -155,6 +74,15 @@ pub struct Transaction {
     #[schema(value_type = String)]
     pub memo: Vec<u8>,
     pub data: Option<TransactionData>,
+    /// BitNames that approve this transaction, inner groups first. Each one
+    /// with a single key has a signature in `Authorized::name_signatures`, in
+    /// the same order. A group is approved once enough of its members were
+    /// approved earlier in this list.
+    #[serde(default)]
+    pub approvals: Vec<BitNameSeqId>,
+    /// Other BitNames on the way from a name to its deepest vault
+    #[serde(default)]
+    pub vaults: Vec<BitNameSeqId>,
 }
 
 impl Transaction {
@@ -164,6 +92,8 @@ impl Transaction {
             outputs,
             memo: Vec::new(),
             data: None,
+            approvals: Vec::new(),
+            vaults: Vec::new(),
         }
     }
 
@@ -188,6 +118,8 @@ impl Transaction {
             outputs,
             memo,
             data,
+            approvals,
+            vaults,
         } = self;
         // Borsh encoding for hashing
         #[derive(BorshSerialize)]
@@ -196,12 +128,14 @@ impl Transaction {
             outputs_commitment: OutputsMerkleRoot,
             memo_digest: Hash,
             data_digest: Hash,
+            approvals_digest: Hash,
         }
         let digest = hashes::hash_with_scratch_buffer(&HashComponents {
             inputs_commitment: inputs.compute_merkle_root(),
             outputs_commitment: outputs.compute_merkle_root()?,
             memo_digest: hashes::hash(memo),
             data_digest: hashes::hash(data),
+            approvals_digest: hashes::hash(&(approvals, vaults)),
         });
         Ok(digest.into())
     }
@@ -216,19 +150,6 @@ impl Transaction {
             .filter(|(_, output)| output.is_value())
     }
 
-    /// return an iterator over bitname outputs
-    pub fn bitname_outputs(&self) -> impl Iterator<Item = &Output> {
-        self.outputs.iter().filter(|output| output.is_bitname())
-    }
-
-    /// true if the tx data corresponds to a bitname registration
-    pub fn is_registration(&self) -> bool {
-        match &self.data {
-            Some(tx_data) => tx_data.is_registration(),
-            None => false,
-        }
-    }
-
     /// true if the tx data corresponds to a regular tx
     pub fn is_regular(&self) -> bool {
         self.data.is_none()
@@ -236,53 +157,23 @@ impl Transaction {
 
     /// true if the tx data corresponds to a reservation
     pub fn is_reservation(&self) -> bool {
+        matches!(self.data, Some(TxData::BitNameReservation { .. }))
+    }
+
+    /// The operation on a BitName, if there is one
+    pub fn name_op(&self) -> Option<&NameOp> {
         match &self.data {
-            Some(tx_data) => tx_data.is_reservation(),
-            None => false,
+            Some(TxData::BitName(op)) => Some(op),
+            Some(TxData::BitNameReservation { .. }) | None => None,
         }
     }
 
-    /// true if the tx data corresponds to an update
-    pub fn is_update(&self) -> bool {
-        match &self.data {
-            Some(tx_data) => tx_data.is_update(),
-            None => false,
-        }
-    }
-
-    /// true if the tx data corresponds to a batch icann registration
-    pub fn is_batch_icann(&self) -> bool {
-        match &self.data {
-            Some(tx_data) => tx_data.is_batch_icann(),
-            None => false,
-        }
-    }
-
-    /// If the tx is a bitname registration, returns the registered BitName
-    pub fn registration_name_hash(&self) -> Option<BitName> {
-        match self.data {
-            Some(TxData::BitNameRegistration { name_hash, .. }) => {
-                Some(name_hash)
-            }
-            _ => None,
-        }
-    }
-
-    /// If the tx is a bitname registration, returns the implied reservation
-    /// commitment
+    /// If the tx reveals a reserved name, returns the commitment of the
+    /// reservation that it burns
     pub fn implied_reservation_commitment(&self) -> Option<Hash> {
-        match self.data {
-            Some(TxData::BitNameRegistration {
-                name_hash,
-                revealed_nonce,
-                ..
-            }) => {
-                let implied_commitment =
-                    blake3::keyed_hash(&revealed_nonce, &name_hash.0).into();
-                Some(implied_commitment)
-            }
-            _ => None,
-        }
+        self.name_op()
+            .and_then(NameOp::revealed_name)
+            .map(RevealedName::commitment)
     }
 
     /// return an iterator over reservation outputs
@@ -300,16 +191,7 @@ impl Transaction {
     pub fn reservation_commitment(&self) -> Option<Hash> {
         match self.data {
             Some(TxData::BitNameReservation { commitment }) => Some(commitment),
-            _ => None,
-        }
-    }
-
-    pub fn batch_icann_data(&self) -> Option<&BatchIcannRegistrationData> {
-        match self.data {
-            Some(TxData::BatchIcann(ref batch_icann_data)) => {
-                Some(batch_icann_data)
-            }
-            _ => None,
+            Some(TxData::BitName(_)) | None => None,
         }
     }
 }
@@ -328,11 +210,6 @@ pub struct FilledTransaction {
 }
 
 impl FilledTransaction {
-    // return an iterator over BitName reservation outputs
-    pub fn bitname_outputs(&self) -> impl Iterator<Item = &Output> {
-        self.transaction.bitname_outputs()
-    }
-
     /// accessor for tx data
     pub fn data(&self) -> &Option<TxData> {
         &self.transaction.data
@@ -370,8 +247,13 @@ impl FilledTransaction {
             .ok_or(ComputeFeeError::Underfunded)
     }
 
-    /// If the tx is a bitname registration, returns the implied reservation
-    /// commitment
+    /// The operation on a BitName, if there is one
+    pub fn name_op(&self) -> Option<&NameOp> {
+        self.transaction.name_op()
+    }
+
+    /// If the tx reveals a reserved name, returns the commitment of the
+    /// reservation that it burns
     pub fn implied_reservation_commitment(&self) -> Option<Hash> {
         self.transaction.implied_reservation_commitment()
     }
@@ -387,11 +269,6 @@ impl FilledTransaction {
         self.transaction.inputs.iter().zip(&self.spent_utxos)
     }
 
-    /// true if the tx data corresponds to a BitName registration
-    pub fn is_registration(&self) -> bool {
-        self.transaction.is_registration()
-    }
-
     /// true if the tx data corresponds to a regular tx
     pub fn is_regular(&self) -> bool {
         self.transaction.is_regular()
@@ -402,24 +279,9 @@ impl FilledTransaction {
         self.transaction.is_reservation()
     }
 
-    /// true if the tx data corresponds to a BitName update
-    pub fn is_update(&self) -> bool {
-        self.transaction.is_update()
-    }
-
-    /// true if the tx data corresponds to a BitName batch icann registration
-    pub fn is_batch_icann(&self) -> bool {
-        self.transaction.is_batch_icann()
-    }
-
     /// accessor for tx outputs
     pub fn outputs(&self) -> &Outputs {
         &self.transaction.outputs
-    }
-
-    /// If the tx is a bitname registration, returns the registered name hash
-    pub fn registration_name_hash(&self) -> Option<BitName> {
-        self.transaction.registration_name_hash()
     }
 
     /// return an iterator over BitName reservation outputs
@@ -430,12 +292,6 @@ impl FilledTransaction {
     /// If the tx is a bitname reservation, returns the reservation commitment
     pub fn reservation_commitment(&self) -> Option<Hash> {
         self.transaction.reservation_commitment()
-    }
-
-    /// If the tx is a batch icann registration, returns the batch icann
-    /// registration data
-    pub fn batch_icann_data(&self) -> Option<&BatchIcannRegistrationData> {
-        self.transaction.batch_icann_data()
     }
 
     /// accessor for txid
@@ -492,36 +348,6 @@ impl FilledTransaction {
             .filter(|(_, filled_output)| filled_output.is_reservation())
     }
 
-    /// return an iterator over spent bitnames
-    pub fn spent_bitnames(
-        &self,
-    ) -> impl DoubleEndedIterator<Item = (&OutPoint, &FilledOutput)> {
-        self.spent_inputs()
-            .filter(|(_, filled_output)| filled_output.is_bitname())
-    }
-
-    /// compute the filled content for BitName outputs
-    fn filled_bitname_output_content(
-        &self,
-    ) -> impl Iterator<Item = FilledOutputContent> + '_ {
-        // Newly created / implicitly seized BitNames appear after any
-        // explicitly spent BitName inputs.
-        let single_registration = self
-            .registration_name_hash()
-            .map(FilledOutputContent::BitName)
-            .into_iter();
-        let batch_icann = self
-            .batch_icann_data()
-            .into_iter()
-            .flat_map(|data| data.name_hashes())
-            .map(FilledOutputContent::BitName);
-        self.spent_bitnames()
-            .map(|(_, filled_output)| filled_output.content())
-            .cloned()
-            .chain(single_registration)
-            .chain(batch_icann)
-    }
-
     /// compute the filled content for BitName reservation outputs
     /// WARNING: do not expose DoubleEndedIterator.
     fn filled_reservation_output_content(
@@ -565,19 +391,14 @@ impl FilledTransaction {
     /// compute the filled outputs.
     /// returns None if the outputs cannot be filled because the tx is invalid
     pub fn filled_outputs(&self) -> Option<Vec<FilledOutput>> {
-        let mut filled_bitname_output_content =
-            self.filled_bitname_output_content();
         let mut filled_reservation_output_content =
             self.filled_reservation_output_content();
         self.outputs()
             .iter()
             .map(|output| {
                 let content = match output.content.clone() {
-                    OutputContent::BitName => {
-                        filled_bitname_output_content.next()?.clone()
-                    }
                     OutputContent::BitNameReservation => {
-                        filled_reservation_output_content.next()?.clone()
+                        filled_reservation_output_content.next()?
                     }
                     OutputContent::Bitcoin(value) => {
                         FilledOutputContent::Bitcoin(value)
@@ -587,7 +408,7 @@ impl FilledTransaction {
                     }
                 };
                 Some(FilledOutput {
-                    address: output.address,
+                    owner: output.owner,
                     content,
                     memo: output.memo.clone(),
                 })
@@ -600,7 +421,12 @@ impl FilledTransaction {
 pub struct Authorized<T> {
     pub transaction: T,
     /// Authorizations are called witnesses in Bitcoin.
+    /// One for each input that belongs to an address, in input order.
     pub authorizations: Vec<Authorization>,
+    /// One for each BitName with a single key in `Transaction::approvals`, in
+    /// the same order. The keys are in table 1.
+    #[serde(default)]
+    pub name_signatures: Vec<Signature>,
 }
 
 pub type AuthorizedTransaction<T = Transaction> = Authorized<T>;
@@ -616,6 +442,7 @@ impl From<Authorized<FilledTransaction>> for AuthorizedTransaction {
         Self {
             transaction: tx.transaction.transaction,
             authorizations: tx.authorizations,
+            name_signatures: tx.name_signatures,
         }
     }
 }
@@ -641,7 +468,7 @@ mod test {
             .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
             .unwrap();
         let withdrawal = Output {
-            address: Address::ALL_ZEROS,
+            owner: Address::ALL_ZEROS.into(),
             content: OutputContent::Withdrawal(WithdrawalOutputContent {
                 value,
                 main_fee,
@@ -652,7 +479,7 @@ mod test {
         assert_eq!(withdrawal.get_value(), value + main_fee);
 
         let value_output = |amount| FilledOutput {
-            address: Address::ALL_ZEROS,
+            owner: Address::ALL_ZEROS.into(),
             content: FilledOutputContent::Bitcoin(BitcoinOutputContent(amount)),
             memo: Vec::new(),
         };

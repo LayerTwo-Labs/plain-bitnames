@@ -1,218 +1,202 @@
 //! Connect and disconnect blocks
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use fallible_iterator::FallibleIterator as _;
-use hashlink::LinkedHashMap;
 use sneed::{RoTxn, RwTxn};
 
 use crate::{
     state::{
-        Error, InBlockState, PrevalidatedBlock, State,
-        bitnames::PrunedBitNameReservation, error,
+        Error, PrevalidatedBlock, State, error,
+        names::{BlockSession, PrunedReservation, signature_checks},
     },
     types::{
-        AmountOverflowError, BatchIcannRegistrationData, BitName, BlockHash,
-        Body, FilledOutput, FilledOutputContent, FilledTransaction,
-        GetAddress as _, GetValue as _, Header, InPoint, MerkleRoot, OutPoint,
-        OutPointKey, OutputContent, SpentOutput, TxData,
-        authorization::{self, BatchVerificationContext},
-        constants,
-        nonempty::NonEmpty,
-        state::BitNameReservationPosition,
+        AmountOverflowError, Authorized, AuthorizedTransaction, Body,
+        FilledOutput, FilledOutputContent, FilledTransaction, GetAddress as _,
+        GetValue as _, Header, InPoint, MerkleRoot, OutPoint, OutPointKey,
+        OutputContent, SpentOutput, Transaction,
+        authorization::{self, BatchVerificationContext, SignatureCheck},
+        transaction::outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
     },
 };
 
-/// An incumbent BitName UTXO implicitly spent by a registration challenge or a
-/// batch ICANN seizure.
-struct ImplicitlySpentBitNameUtxo {
-    bitname: BitName,
-    outpoint: OutPoint,
-    output: FilledOutput,
-    inpoint: InPoint,
+/// A valid transaction, apart from its signatures
+pub struct ValidatedTransaction {
+    pub filled: FilledTransaction,
+    pub fee: bitcoin::Amount,
+    /// Signatures that still have to be checked
+    pub signatures: Vec<SignatureCheck>,
 }
 
-fn lookup_utxo(
-    state: &State,
-    rotxn: &RoTxn,
-    pending_utxos: Option<&BTreeMap<OutPointKey, FilledOutput>>,
-    outpoint: OutPoint,
-) -> Result<FilledOutput, Error> {
-    let key = OutPointKey::from(&outpoint);
-    if let Some(output) = pending_utxos.and_then(|puts| puts.get(&key)) {
-        return Ok(output.clone());
-    }
-    state
-        .utxos
-        .try_get(rotxn, &key)?
-        .ok_or_else(|| error::NoUtxo { outpoint }.into())
+/// Validates the transactions of a block in order
+pub struct BlockValidator<'a> {
+    state: &'a State,
+    rotxn: &'a RoTxn<'a>,
+    names: BlockSession<'a>,
+    /// Outpoints that were spent earlier in the block
+    spent: HashSet<OutPoint>,
+    /// Sidechain height of the block
+    height: u32,
+    prev_main_height: u32,
+    n_txs: u32,
 }
 
-/// Find the incumbent UTXOs implicitly spent by a batch ICANN registration.
-fn find_utxos_implicitly_spent_by_batch_icann_registration(
-    state: &State,
-    rotxn: &RoTxn,
-    pending_utxos: Option<&BTreeMap<OutPointKey, FilledOutput>>,
-    filled_tx: &FilledTransaction,
-    batch_icann_data: &BatchIcannRegistrationData,
-) -> Result<Vec<ImplicitlySpentBitNameUtxo>, Error> {
-    let mut replaced = Vec::new();
-    let inpoint = InPoint::BatchIcann {
-        txid: filled_tx.txid(),
-    };
-    for name_hash in batch_icann_data.name_hashes() {
-        if state.bitnames.try_get_bitname(rotxn, &name_hash)?.is_none() {
-            continue;
-        }
-        let outpoint = state
-            .bitnames
-            .try_get_bitname_outpoint(rotxn, &name_hash)?
-            .ok_or(error::BitName::MissingRegistrationUtxo {
-                bitname: name_hash,
-            })?;
-        let output = lookup_utxo(state, rotxn, pending_utxos, outpoint)?;
-        replaced.push(ImplicitlySpentBitNameUtxo {
-            bitname: name_hash,
-            outpoint,
-            output,
-            inpoint,
-        });
-    }
-    Ok(replaced)
-}
-
-/// Find the incumbent UTXO implicitly spent by a registration challenge, and
-/// the inpoint of the reservation that authorizes the challenge.
-fn find_utxo_implicitly_spent_by_bitname_registration(
-    state: &State,
-    rotxn: &RoTxn,
-    pending_utxos: Option<&BTreeMap<OutPointKey, FilledOutput>>,
-    filled_tx: &FilledTransaction,
-    bitname: &BitName,
-) -> Result<Option<ImplicitlySpentBitNameUtxo>, Error> {
-    if state.bitnames.try_get_bitname(rotxn, bitname)?.is_none() {
-        return Ok(None);
-    }
-    let outpoint = state
-        .bitnames
-        .try_get_bitname_outpoint(rotxn, bitname)?
-        .ok_or(error::BitName::MissingRegistrationUtxo { bitname: *bitname })?;
-    let output = lookup_utxo(state, rotxn, pending_utxos, outpoint)?;
-    let implied_commitment = filled_tx
-        .implied_reservation_commitment()
-        .expect("a registration should have an implied commitment");
-    let vin = filled_tx
-        .spent_inputs()
-        .enumerate()
-        .find_map(|(vin, (_, output))| {
-            let (_, commitment) = output.reservation_data()?;
-            (*commitment == implied_commitment).then_some(vin as u32)
+/// Check the number of reservations in the outputs:
+/// * A tx that makes a reservation has one more than in its inputs
+/// * A tx that reveals a name has one less than in its inputs
+/// * Any other tx has as many as in its inputs
+fn validate_reservations(tx: &FilledTransaction) -> Result<(), Error> {
+    let n_reservation_inputs: usize = tx.spent_reservations().count();
+    let n_reservation_outputs: usize = tx.reservation_outputs().count();
+    let n_made = usize::from(tx.is_reservation());
+    let n_burned = usize::from(tx.implied_reservation_commitment().is_some());
+    if n_reservation_inputs + n_made == n_reservation_outputs + n_burned {
+        Ok(())
+    } else {
+        Err(Error::UnbalancedReservations {
+            n_reservation_inputs,
+            n_reservation_outputs,
         })
-        .ok_or(error::BitName::NoReservationForRegistration {
-            bitname: *bitname,
-        })?;
-    let inpoint = InPoint::Regular {
-        txid: filled_tx.txid(),
-        vin,
-    };
-    Ok(Some(ImplicitlySpentBitNameUtxo {
-        bitname: *bitname,
-        outpoint,
-        output,
-        inpoint,
-    }))
+    }
 }
 
-fn prune_expired_bitname_reservations(
-    state: &State,
-    rwtxn: &mut RwTxn,
-    block_hash: &BlockHash,
-    main_height: u32,
-) -> Result<(), Error> {
-    let Some(max_reservation_height) =
-        main_height.checked_sub(constants::MAX_RESERVATION_AGE)
-    else {
-        return Ok(());
-    };
-    let expired_outpoints = state
-        .bitnames
-        .reservation_outpoints_through_initial_mainchain_height(
-            rwtxn,
-            max_reservation_height,
-        )?;
-    let mut pruned: Option<NonEmpty<_>> = None;
-    expired_outpoints
-        .map_err(Error::from)
-        .for_each(|outpoint| {
-            let output = state
-                .utxos
-                .try_get(rwtxn, &OutPointKey::from(&outpoint))?
-                .ok_or(error::NoUtxo { outpoint })?;
-            let (reservation_txid, _) = output
-                .reservation_data()
-                .expect("expiry index entries should refer to reservations");
-            let Some(position) = state
-                .bitnames
-                .try_get_reservation_heights(rwtxn, reservation_txid)?
-            else {
-                return Err(error::BitName::MissingReservation {
-                    txid: *reservation_txid,
+impl<'a> BlockValidator<'a> {
+    pub(in crate::state) fn new(
+        state: &'a State,
+        rotxn: &'a RoTxn<'a>,
+        prev_main_height: u32,
+    ) -> Result<Self, Error> {
+        let height = state.try_get_height(rotxn)?.map_or(0, |h| h + 1);
+        let names =
+            BlockSession::begin(&state.names, rotxn, height, prev_main_height)?;
+        Ok(Self {
+            state,
+            rotxn,
+            names,
+            spent: HashSet::new(),
+            height,
+            prev_main_height,
+            n_txs: 0,
+        })
+    }
+
+    fn validate_maturity(&self, outpoint: &OutPoint) -> Result<(), Error> {
+        match outpoint {
+            OutPoint::Coinbase { txid, vout: _ } => {
+                let coinbase_height =
+                    self.state.coinbase_height.get(self.rotxn, txid)?;
+                if self
+                    .height
+                    .checked_sub(coinbase_height)
+                    .is_none_or(|age| age < COINBASE_MATURITY)
+                {
+                    return Err(error::ImmatureOutPoint::Coinbase.into());
                 }
-                .into());
-            };
-            let pruned_reservation = PrunedBitNameReservation {
-                outpoint,
-                output,
-                heights: position,
-            };
-            match pruned.as_mut() {
-                Some(pruned) => pruned.push(pruned_reservation),
-                None => pruned = Some(NonEmpty::new(pruned_reservation)),
             }
-            Ok(())
-        })?;
-    if let Some(pruned) = pruned {
-        for reservation in &pruned {
-            let outpoint_key = OutPointKey::from(&reservation.outpoint);
-            if !state.utxos.delete(rwtxn, &outpoint_key)? {
-                return Err(error::NoUtxo {
-                    outpoint: reservation.outpoint,
+            OutPoint::Deposit(bitcoin::OutPoint { txid, vout: _ }) => {
+                let deposit_height = self
+                    .state
+                    .deposit_mainchain_height
+                    .get(self.rotxn, txid)?;
+                if self
+                    .prev_main_height
+                    .checked_sub(deposit_height)
+                    .is_none_or(|age| age < DEPOSIT_MATURITY)
+                {
+                    return Err(error::ImmatureOutPoint::Deposit.into());
                 }
-                .into());
+            }
+            OutPoint::Regular { .. }
+            | OutPoint::UnsuccessfulWithdrawal { .. } => (),
+        }
+        Ok(())
+    }
+
+    /// Validate the next transaction, and apply its changes for later ones.
+    /// Nothing changes if it is invalid. Coins can only be spent if they
+    /// existed before the block.
+    ///
+    /// The caller must check the returned signatures.
+    pub fn apply(
+        &mut self,
+        tx: &AuthorizedTransaction,
+    ) -> Result<ValidatedTransaction, Error> {
+        let mut inputs = HashSet::with_capacity(tx.transaction.inputs.len());
+        for input in &tx.transaction.inputs {
+            if !inputs.insert(*input) || self.spent.contains(input) {
+                return Err(Error::UtxoDoubleSpent);
             }
         }
-        let () = state
-            .bitnames
-            .put_pruned_reservations(rwtxn, block_hash, pruned)?;
+        let filled =
+            self.state.fill_transaction(self.rotxn, &tx.transaction)?;
+        validate_reservations(&filled)?;
+        for input in &inputs {
+            self.validate_maturity(input)?;
+        }
+        let fee = filled.fee()?;
+        // Coins of BitNames are authorized by the approvals instead
+        let addresses: Vec<_> = filled
+            .spent_utxos
+            .iter()
+            .filter_map(|output| output.owner.address())
+            .collect();
+        if tx.authorizations.len() != addresses.len() {
+            return Err(Error::WrongNumberOfAuthorizations {
+                expected: addresses.len(),
+                received: tx.authorizations.len(),
+            });
+        }
+        for (authorization, address) in tx.authorizations.iter().zip(addresses)
+        {
+            if authorization.get_address() != address {
+                return Err(Error::WrongPubKeyForAddress);
+            }
+        }
+        let authorized = Authorized {
+            transaction: filled,
+            authorizations: tx.authorizations.clone(),
+            name_signatures: tx.name_signatures.clone(),
+        };
+        let keys = self.names.apply(&authorized, self.n_txs)?;
+        self.spent.extend(inputs);
+        self.n_txs += 1;
+        Ok(ValidatedTransaction {
+            filled: authorized.transaction,
+            fee,
+            signatures: signature_checks(tx, keys),
+        })
     }
-    Ok(())
 }
 
-fn restore_pruned_bitname_reservations(
-    state: &State,
-    rwtxn: &mut RwTxn,
-    block_hash: &crate::types::BlockHash,
-) -> Result<(), Error> {
-    if let Some(pruned) = state
-        .bitnames()
-        .restore_pruned_reservations(rwtxn, block_hash)?
-    {
-        for reservation in pruned.into_iter().rev() {
-            state.utxos.put(
-                rwtxn,
-                &OutPointKey::from(&reservation.outpoint),
-                &reservation.output,
-            )?;
-        }
-    }
-    Ok(())
+fn filled_coinbase_outputs(body: &Body) -> Result<Vec<FilledOutput>, Error> {
+    body.coinbase
+        .outputs
+        .iter()
+        .map(|output| {
+            let content = match output.content.clone() {
+                OutputContent::Bitcoin(value) => {
+                    FilledOutputContent::Bitcoin(value)
+                }
+                OutputContent::Withdrawal(withdrawal) => {
+                    FilledOutputContent::BitcoinWithdrawal(withdrawal)
+                }
+                OutputContent::BitNameReservation => {
+                    return Err(Error::BadCoinbaseOutputContent);
+                }
+            };
+            Ok(FilledOutput {
+                owner: output.owner,
+                content,
+                memo: output.memo.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Validate a block, returning the merkle root and fees
-pub fn validate(
+pub fn validate<'a>(
     batch_verification_context: &BatchVerificationContext,
-    state: &State,
-    rotxn: &RoTxn,
+    state: &'a State,
+    rotxn: &'a RoTxn<'a>,
     header: &Header,
     prev_main_height: u32,
     body: &Body,
@@ -230,10 +214,10 @@ pub fn validate(
 
 /// Prevalidate a block, returning a PrevalidatedBlock with computed values
 /// to avoid redundant computation during connection
-pub fn prevalidate(
+pub fn prevalidate<'a>(
     batch_verification_ctxt: &BatchVerificationContext,
-    state: &State,
-    rotxn: &RoTxn,
+    state: &'a State,
+    rotxn: &'a RoTxn<'a>,
     header: &Header,
     prev_main_height: u32,
     body: &Body,
@@ -261,26 +245,31 @@ pub fn prevalidate(
             .ok_or(AmountOverflowError)?;
     }
 
-    // Fill all transactions against pre-block UTXOs
-    let filled_transactions: Vec<_> = body
-        .transactions
-        .iter()
-        .map(|t| state.fill_transaction(rotxn, t))
-        .collect::<Result<_, _>>()?;
-
-    // Validate transactions sequentially in block order, tracking in-block
-    // spent outpoints and BitName registration/seizure state transitions.
+    if body.witnesses.len() != body.transactions.len() {
+        return Err(Error::WrongNumberOfWitnesses {
+            expected: body.transactions.len(),
+            received: body.witnesses.len(),
+        });
+    }
+    let mut validator = state.begin_block(rotxn, prev_main_height)?;
+    let () = validator
+        .names
+        .check_coinbase(body.coinbase.outputs.as_slice())?;
+    let mut filled_transactions = Vec::with_capacity(body.transactions.len());
+    let mut signatures = Vec::new();
     let mut total_fees = bitcoin::Amount::ZERO;
-    let mut in_block = InBlockState::default();
-    for filled_transaction in &filled_transactions {
+    for (tx_index, tx) in body.authorized_transactions().iter().enumerate() {
+        let validated = validator.apply(tx)?;
         total_fees = total_fees
-            .checked_add(state.validate_and_apply_in_block(
-                rotxn,
-                prev_main_height,
-                filled_transaction,
-                &mut in_block,
-            )?)
+            .checked_add(validated.fee)
             .ok_or(AmountOverflowError)?;
+        filled_transactions.push(validated.filled);
+        signatures.extend(
+            validated
+                .signatures
+                .into_iter()
+                .map(|check| SignatureCheck { tx_index, ..check }),
+        );
     }
     if coinbase_value > total_fees {
         return Err(Error::NotEnoughFees);
@@ -288,7 +277,7 @@ pub fn prevalidate(
     let computed_merkle_root = Body::compute_merkle_root(
         &body.coinbase,
         filled_transactions.as_slice(),
-        &body.authorizations,
+        &body.witnesses,
     )?;
     if computed_merkle_root != header.merkle_root {
         let err = Error::InvalidBody {
@@ -297,40 +286,21 @@ pub fn prevalidate(
         };
         return Err(err);
     }
-    // The authorization and address checks below pair authorizations with
-    // spent UTXOs positionally via `zip`, which silently ignores any trailing
-    // inputs when there are fewer authorizations than inputs requiring one.
-    // Require an exact count so that every input requiring authorization is
-    // covered by a provided authorization.
-    let n_authorizations_required: usize = filled_transactions
-        .iter()
-        .map(|t| t.spent_utxos.len())
-        .sum();
-    if body.authorizations.len() != n_authorizations_required {
-        return Err(Error::WrongNumberOfAuthorizations {
-            expected: n_authorizations_required,
-            received: body.authorizations.len(),
-        });
-    }
-    let spent_utxos = filled_transactions
-        .iter()
-        .flat_map(|t| t.spent_utxos.iter());
-    for (authorization, spent_utxo) in
-        body.authorizations.iter().zip(spent_utxos)
-    {
-        if authorization.get_address() != spent_utxo.address {
-            return Err(Error::WrongPubKeyForAddress);
-        }
-    }
-    let () =
-        authorization::verify_authorizations(batch_verification_ctxt, body)?;
+    let (name_changes, expired_reservations) = validator.names.finish()?;
+    let transactions: Vec<&Transaction> = body.transactions.iter().collect();
+    let () = authorization::verify_signatures(
+        batch_verification_ctxt,
+        &transactions,
+        &signatures,
+    )?;
     Ok(PrevalidatedBlock {
         filled_transactions,
         computed_merkle_root,
         total_fees,
         coinbase_value,
         next_height,
-        prev_main_height,
+        name_changes,
+        expired_reservations,
     })
 }
 
@@ -343,226 +313,48 @@ pub fn connect_prevalidated(
     body: &Body,
     prevalidated: PrevalidatedBlock,
 ) -> Result<MerkleRoot, Error> {
-    // Use precomputed height and merkle root (validation already done in prevalidate)
-    let height = prevalidated.next_height;
-    let prev_main_height = prevalidated.prev_main_height;
-    let merkle_root = prevalidated.computed_merkle_root;
+    let PrevalidatedBlock {
+        filled_transactions,
+        computed_merkle_root: merkle_root,
+        total_fees: _,
+        coinbase_value: _,
+        next_height: height,
+        name_changes,
+        expired_reservations,
+    } = prevalidated;
     let coinbase_txid = header.compute_coinbase_txid();
 
     // Accumulate DB mutations to apply in sorted key order for better locality
-    let mut utxo_deletes: BTreeMap<OutPointKey, ()> = BTreeMap::new();
     let mut stxo_puts: BTreeMap<OutPointKey, SpentOutput> = BTreeMap::new();
     let mut utxo_puts: BTreeMap<OutPointKey, FilledOutput> = BTreeMap::new();
 
-    // Handle coinbase outputs (accumulate puts)
-    for (vout, output) in body.coinbase.outputs.iter().enumerate() {
+    for (output, vout) in filled_coinbase_outputs(body)?.into_iter().zip(0..) {
         let outpoint = OutPoint::Coinbase {
             txid: coinbase_txid,
-            vout: vout as u32,
+            vout,
         };
-        let filled_content = match output.content.clone() {
-            OutputContent::Bitcoin(value) => {
-                FilledOutputContent::Bitcoin(value)
-            }
-            OutputContent::Withdrawal(withdrawal) => {
-                FilledOutputContent::BitcoinWithdrawal(withdrawal)
-            }
-            OutputContent::BitName | OutputContent::BitNameReservation => {
-                return Err(Error::BadCoinbaseOutputContent);
-            }
-        };
-        let filled_output = FilledOutput {
-            address: output.address,
-            content: filled_content,
-            memo: output.memo.clone(),
-        };
-        utxo_puts.insert(OutPointKey::from(&outpoint), filled_output);
+        utxo_puts.insert(OutPointKey::from(&outpoint), output);
     }
-
-    if height == 0 {
-        state
-            .genesis_prev_main_height
-            .put(rwtxn, &(), &prev_main_height)?;
-    }
-
-    // Process transactions using precomputed filled_transactions
-    for (tx_index, (transaction, filled_tx)) in body
-        .transactions
-        .iter()
-        .zip(&prevalidated.filled_transactions)
-        .enumerate()
-    {
+    for filled_tx in &filled_transactions {
         let txid = filled_tx.txid();
-        // Accumulate input deletes and STXO puts
-        for (vin, input) in filled_tx.inputs().iter().enumerate() {
-            let key = OutPointKey::from(input);
-            let spent_output = state
-                .utxos
-                .try_get(rwtxn, &key)?
-                .ok_or(error::NoUtxo { outpoint: *input })?;
-            let () = state
-                .bitnames
-                .delete_reservation_outpoint_at_initial_height(
-                    rwtxn,
-                    input,
-                    &spent_output,
-                )?;
-            let () = state.bitnames.delete_bitname_outpoint(
-                rwtxn,
-                input,
-                &spent_output,
-            )?;
+        for ((input, output), vin) in filled_tx.spent_inputs().zip(0..) {
             let spent_output = SpentOutput {
-                output: spent_output,
-                inpoint: InPoint::Regular {
-                    txid,
-                    vin: vin as u32,
-                },
+                output: output.clone(),
+                inpoint: InPoint::Regular { txid, vin },
             };
-            utxo_deletes.insert(key, ());
-            stxo_puts.insert(key, spent_output);
+            stxo_puts.insert(OutPointKey::from(input), spent_output);
         }
-
-        let replaced_registration = match &transaction.data {
-            Some(TxData::BitNameRegistration { name_hash, .. }) => {
-                find_utxo_implicitly_spent_by_bitname_registration(
-                    state,
-                    rwtxn,
-                    Some(&utxo_puts),
-                    filled_tx,
-                    name_hash,
-                )?
-            }
-            _ => None,
-        };
-        let replaced_outpoint =
-            replaced_registration.as_ref().map(|spent| spent.outpoint);
-        if let Some(ImplicitlySpentBitNameUtxo {
-            bitname: _,
-            outpoint,
-            output,
-            inpoint,
-        }) = replaced_registration
-        {
-            let () = state
-                .bitnames
-                .delete_bitname_outpoint(rwtxn, &outpoint, &output)?;
-            let key = OutPointKey::from(&outpoint);
-            if utxo_puts.remove(&key).is_none() {
-                utxo_deletes.insert(key, ());
-            }
-            stxo_puts.insert(key, SpentOutput { output, inpoint });
-        }
-
-        let replaced_batch_icann = match &transaction.data {
-            Some(TxData::BatchIcann(batch_icann_data)) => {
-                find_utxos_implicitly_spent_by_batch_icann_registration(
-                    state,
-                    rwtxn,
-                    Some(&utxo_puts),
-                    filled_tx,
-                    batch_icann_data,
-                )?
-            }
-            _ => Vec::new(),
-        };
-        let mut replaced_batch_icann_outpoints =
-            LinkedHashMap::with_capacity(replaced_batch_icann.len());
-        for ImplicitlySpentBitNameUtxo {
-            bitname,
-            outpoint,
-            output,
-            inpoint,
-        } in replaced_batch_icann
-        {
-            let () = state
-                .bitnames
-                .delete_bitname_outpoint(rwtxn, &outpoint, &output)?;
-            let key = OutPointKey::from(&outpoint);
-            if utxo_puts.remove(&key).is_none() {
-                utxo_deletes.insert(key, ());
-            }
-            stxo_puts.insert(key, SpentOutput { output, inpoint });
-            replaced_batch_icann_outpoints.insert(bitname, outpoint);
-        }
-
-        // Accumulate output UTXO puts
         let filled_outputs = filled_tx
             .filled_outputs()
             .ok_or(Error::FillTxOutputContentsFailed)?;
-        for (vout, filled_output) in filled_outputs.iter().enumerate() {
-            let outpoint = OutPoint::Regular {
-                txid,
-                vout: vout as u32,
-            };
-            utxo_puts
-                .insert(OutPointKey::from(&outpoint), filled_output.clone());
-        }
-
-        // Bitname-specific DB updates (apply now; separate DB tree)
-        match &transaction.data {
-            None => (),
-            Some(TxData::BitNameReservation { commitment }) => {
-                state.bitnames.put_reservation(
-                    rwtxn,
-                    &txid,
-                    commitment,
-                    BitNameReservationPosition {
-                        sidechain: height,
-                        mainchain: prev_main_height,
-                        tx_index: tx_index as u32,
-                    },
-                )?;
-            }
-            Some(TxData::BitNameRegistration {
-                name_hash,
-                revealed_nonce: _,
-                bitname_data,
-            }) => {
-                let () = state.bitnames.apply_registration(
-                    rwtxn,
-                    filled_tx,
-                    *name_hash,
-                    bitname_data,
-                    height,
-                    replaced_outpoint,
-                )?;
-            }
-            Some(TxData::BitNameUpdate(bitname_updates)) => {
-                let () = state.bitnames.apply_updates(
-                    rwtxn,
-                    filled_tx,
-                    (**bitname_updates).clone(),
-                    height,
-                )?;
-            }
-            Some(TxData::BatchIcann(batch_icann_data)) => {
-                let () = state.bitnames.apply_batch_icann(
-                    rwtxn,
-                    filled_tx,
-                    batch_icann_data,
-                    height,
-                    replaced_batch_icann_outpoints,
-                )?;
-            }
-        }
-        for (vout, output) in filled_outputs.iter().enumerate() {
-            let outpoint = OutPoint::Regular {
-                txid,
-                vout: vout as u32,
-            };
-            let () =
-                state.bitnames.put_reservation_outpoint_at_initial_height(
-                    rwtxn, &outpoint, output,
-                )?;
-            let () = state
-                .bitnames
-                .put_bitname_outpoint(rwtxn, &outpoint, output)?;
+        for (output, vout) in filled_outputs.into_iter().zip(0..) {
+            let outpoint = OutPoint::Regular { txid, vout };
+            utxo_puts.insert(OutPointKey::from(&outpoint), output);
         }
     }
 
     // Apply accumulated DB mutations in sorted key order
-    for key in utxo_deletes.keys() {
+    for key in stxo_puts.keys() {
         state.utxos.delete(rwtxn, key)?;
     }
     for (key, spent_output) in &stxo_puts {
@@ -571,12 +363,18 @@ pub fn connect_prevalidated(
     for (key, output) in &utxo_puts {
         state.utxos.put(rwtxn, key, output)?;
     }
-    let () = prune_expired_bitname_reservations(
-        state,
-        rwtxn,
-        &header.hash(),
-        prev_main_height,
-    )?;
+    // Reservations that expired can't be spent, so they are deleted
+    let mut pruned = Vec::with_capacity(expired_reservations.len());
+    for outpoint in expired_reservations {
+        let key = OutPointKey::from(&outpoint);
+        let output = state
+            .utxos
+            .try_get(rwtxn, &key)?
+            .ok_or(error::NoUtxo { outpoint })?;
+        state.utxos.delete(rwtxn, &key)?;
+        pruned.push(PrunedReservation { outpoint, output });
+    }
+    let () = state.names.connect(rwtxn, height, name_changes, pruned)?;
 
     // NOTE: the tip, height, and coinbase height are NOT updated here;
     // that happens after the block's transactions, in `connect_header`.
@@ -602,245 +400,6 @@ pub fn connect_header(
     Ok(())
 }
 
-pub fn connect(
-    state: &State,
-    rwtxn: &mut RwTxn,
-    header: &Header,
-    body: &Body,
-    prev_main_height: u32,
-) -> Result<MerkleRoot, Error> {
-    let height = state.try_get_height(rwtxn)?.map_or(0, |height| height + 1);
-    let tip_hash = state.try_get_tip(rwtxn)?;
-    if tip_hash != header.prev_side_hash {
-        let err = error::InvalidHeader::PrevSideHash {
-            expected: tip_hash,
-            received: header.prev_side_hash,
-        };
-        return Err(Error::InvalidHeader(err));
-    }
-    let coinbase_txid = header.compute_coinbase_txid();
-    for (vout, output) in body.coinbase.outputs.iter().enumerate() {
-        let outpoint = OutPoint::Coinbase {
-            txid: coinbase_txid,
-            vout: vout as u32,
-        };
-        let filled_content = match output.content.clone() {
-            OutputContent::Bitcoin(value) => {
-                FilledOutputContent::Bitcoin(value)
-            }
-            OutputContent::Withdrawal(withdrawal) => {
-                FilledOutputContent::BitcoinWithdrawal(withdrawal)
-            }
-            OutputContent::BitName | OutputContent::BitNameReservation => {
-                return Err(Error::BadCoinbaseOutputContent);
-            }
-        };
-        let filled_output = FilledOutput {
-            address: output.address,
-            content: filled_content,
-            memo: output.memo.clone(),
-        };
-        state.utxos.put(
-            rwtxn,
-            &OutPointKey::from(&outpoint),
-            &filled_output,
-        )?;
-    }
-    if height == 0 {
-        state
-            .genesis_prev_main_height
-            .put(rwtxn, &(), &prev_main_height)?;
-    }
-    let mut filled_txs: Vec<FilledTransaction> = Vec::new();
-    for (tx_index, transaction) in body.transactions.iter().enumerate() {
-        let filled_tx = state.fill_transaction(rwtxn, transaction)?;
-        let txid = filled_tx.txid();
-        for (vin, input) in filled_tx.inputs().iter().enumerate() {
-            let spent_output = state
-                .utxos
-                .try_get(rwtxn, &OutPointKey::from(input))?
-                .ok_or(error::NoUtxo { outpoint: *input })?;
-            let () = state
-                .bitnames
-                .delete_reservation_outpoint_at_initial_height(
-                    rwtxn,
-                    input,
-                    &spent_output,
-                )?;
-            let () = state.bitnames.delete_bitname_outpoint(
-                rwtxn,
-                input,
-                &spent_output,
-            )?;
-            let spent_output = SpentOutput {
-                output: spent_output,
-                inpoint: InPoint::Regular {
-                    txid,
-                    vin: vin as u32,
-                },
-            };
-            state.utxos.delete(rwtxn, &OutPointKey::from(input))?;
-            state
-                .stxos
-                .put(rwtxn, &OutPointKey::from(input), &spent_output)?;
-        }
-        let replaced_registration = match &transaction.data {
-            Some(TxData::BitNameRegistration { name_hash, .. }) => {
-                find_utxo_implicitly_spent_by_bitname_registration(
-                    state, rwtxn, None, &filled_tx, name_hash,
-                )?
-            }
-            _ => None,
-        };
-        let replaced_outpoint =
-            replaced_registration.as_ref().map(|spent| spent.outpoint);
-        if let Some(ImplicitlySpentBitNameUtxo {
-            bitname: _,
-            outpoint,
-            output,
-            inpoint,
-        }) = replaced_registration
-        {
-            let () = state
-                .bitnames
-                .delete_bitname_outpoint(rwtxn, &outpoint, &output)?;
-            let key = OutPointKey::from(&outpoint);
-            state.utxos.delete(rwtxn, &key)?;
-            state
-                .stxos
-                .put(rwtxn, &key, &SpentOutput { output, inpoint })?;
-        }
-        let replaced_batch_icann = match &transaction.data {
-            Some(TxData::BatchIcann(batch_icann_data)) => {
-                find_utxos_implicitly_spent_by_batch_icann_registration(
-                    state,
-                    rwtxn,
-                    None,
-                    &filled_tx,
-                    batch_icann_data,
-                )?
-            }
-            _ => Vec::new(),
-        };
-        let mut replaced_batch_icann_outpoints =
-            LinkedHashMap::with_capacity(replaced_batch_icann.len());
-        for ImplicitlySpentBitNameUtxo {
-            bitname,
-            outpoint,
-            output,
-            inpoint,
-        } in replaced_batch_icann
-        {
-            let () = state
-                .bitnames
-                .delete_bitname_outpoint(rwtxn, &outpoint, &output)?;
-            let key = OutPointKey::from(&outpoint);
-            state.utxos.delete(rwtxn, &key)?;
-            state
-                .stxos
-                .put(rwtxn, &key, &SpentOutput { output, inpoint })?;
-            replaced_batch_icann_outpoints.insert(bitname, outpoint);
-        }
-        let filled_outputs = filled_tx
-            .filled_outputs()
-            .ok_or(Error::FillTxOutputContentsFailed)?;
-        for (vout, filled_output) in filled_outputs.iter().enumerate() {
-            let outpoint = OutPoint::Regular {
-                txid,
-                vout: vout as u32,
-            };
-            state.utxos.put(
-                rwtxn,
-                &OutPointKey::from(&outpoint),
-                filled_output,
-            )?;
-        }
-        match &transaction.data {
-            None => (),
-            Some(TxData::BitNameReservation { commitment }) => {
-                state.bitnames.put_reservation(
-                    rwtxn,
-                    &txid,
-                    commitment,
-                    BitNameReservationPosition {
-                        sidechain: height,
-                        mainchain: prev_main_height,
-                        tx_index: tx_index as u32,
-                    },
-                )?;
-            }
-            Some(TxData::BitNameRegistration {
-                name_hash,
-                revealed_nonce: _,
-                bitname_data,
-            }) => {
-                let () = state.bitnames.apply_registration(
-                    rwtxn,
-                    &filled_tx,
-                    *name_hash,
-                    bitname_data,
-                    height,
-                    replaced_outpoint,
-                )?;
-            }
-            Some(TxData::BitNameUpdate(bitname_updates)) => {
-                let () = state.bitnames.apply_updates(
-                    rwtxn,
-                    &filled_tx,
-                    (**bitname_updates).clone(),
-                    height,
-                )?;
-            }
-            Some(TxData::BatchIcann(batch_icann_data)) => {
-                let () = state.bitnames.apply_batch_icann(
-                    rwtxn,
-                    &filled_tx,
-                    batch_icann_data,
-                    height,
-                    replaced_batch_icann_outpoints,
-                )?;
-            }
-        }
-        for (vout, output) in filled_outputs.iter().enumerate() {
-            let outpoint = OutPoint::Regular {
-                txid,
-                vout: vout as u32,
-            };
-            let () =
-                state.bitnames.put_reservation_outpoint_at_initial_height(
-                    rwtxn, &outpoint, output,
-                )?;
-            let () = state
-                .bitnames
-                .put_bitname_outpoint(rwtxn, &outpoint, output)?;
-        }
-        filled_txs.push(filled_tx);
-    }
-    let merkle_root = Body::compute_merkle_root(
-        &body.coinbase,
-        filled_txs.as_slice(),
-        &body.authorizations,
-    )?;
-    if merkle_root != header.merkle_root {
-        let err = Error::InvalidBody {
-            expected: header.merkle_root,
-            computed: merkle_root,
-        };
-        return Err(err);
-    }
-    let block_hash = header.hash();
-    state.tip.put(rwtxn, &(), &block_hash)?;
-    state.coinbase_height.put(rwtxn, &coinbase_txid, &height)?;
-    state.height.put(rwtxn, &(), &height)?;
-    let () = prune_expired_bitname_reservations(
-        state,
-        rwtxn,
-        &block_hash,
-        prev_main_height,
-    )?;
-    Ok(merkle_root)
-}
-
 pub fn disconnect_tip_body(
     state: &State,
     rwtxn: &mut RwTxn,
@@ -859,107 +418,20 @@ pub fn disconnect_tip_body(
     let height = state
         .try_get_height(rwtxn)?
         .expect("Height should not be None");
-    // Pruning is applied after transactions during connection, so restore
+    // Expired reservations are pruned after transactions during connection, so restore
     // pruned reservations before reverting transactions.
-    let () = restore_pruned_bitname_reservations(state, rwtxn, &block_hash)?;
+    for PrunedReservation { outpoint, output } in
+        state.names.disconnect(rwtxn, height)?
+    {
+        state
+            .utxos
+            .put(rwtxn, &OutPointKey::from(&outpoint), &output)?;
+    }
     // revert txs, last-to-first
     let mut filled_txs: Vec<FilledTransaction> = Vec::new();
     body.transactions.iter().rev().try_for_each(|tx| {
         let txid = tx.txid();
         let filled_tx = state.fill_transaction_from_stxos(rwtxn, tx.clone())?;
-        let filled_outputs = filled_tx
-            .filled_outputs()
-            .ok_or(Error::FillTxOutputContentsFailed)?;
-        for (vout, output) in filled_outputs.iter().enumerate() {
-            let outpoint = OutPoint::Regular {
-                txid,
-                vout: vout as u32,
-            };
-            let () = state
-                .bitnames
-                .delete_reservation_outpoint_at_initial_height(
-                    rwtxn, &outpoint, output,
-                )?;
-            let () = state
-                .bitnames
-                .delete_bitname_outpoint(rwtxn, &outpoint, output)?;
-        }
-        // revert transaction effects
-        match &tx.data {
-            None => (),
-            #[allow(clippy::collapsible_match, reason = "false positive")]
-            Some(TxData::BitNameReservation { .. }) => {
-                if !state.bitnames.delete_reservation(rwtxn, &txid)? {
-                    let err = error::BitName::MissingReservation { txid };
-                    return Err(err.into());
-                }
-            }
-            Some(TxData::BitNameRegistration {
-                name_hash,
-                revealed_nonce: _,
-                bitname_data,
-            }) => {
-                let replaced_outpoint = state.bitnames.revert_registration(
-                    rwtxn,
-                    &filled_tx,
-                    *name_hash,
-                    bitname_data,
-                    height,
-                )?;
-                if let Some(outpoint) = replaced_outpoint {
-                    let outpoint_key = OutPointKey::from(&outpoint);
-                    let spent_output = state
-                        .stxos
-                        .try_get(rwtxn, &outpoint_key)?
-                        .ok_or(Error::NoStxo { outpoint })?;
-                    state.stxos.delete(rwtxn, &outpoint_key)?;
-                    state.utxos.put(
-                        rwtxn,
-                        &outpoint_key,
-                        &spent_output.output,
-                    )?;
-                    let () = state.bitnames.put_bitname_outpoint(
-                        rwtxn,
-                        &outpoint,
-                        &spent_output.output,
-                    )?;
-                }
-            }
-            Some(TxData::BitNameUpdate(bitname_updates)) => {
-                let () = state.bitnames.revert_updates(
-                    rwtxn,
-                    &filled_tx,
-                    (**bitname_updates).clone(),
-                    height,
-                )?;
-            }
-            Some(TxData::BatchIcann(batch_icann_data)) => {
-                let replaced_outpoints = state.bitnames.revert_batch_icann(
-                    rwtxn,
-                    &filled_tx,
-                    batch_icann_data,
-                    height,
-                )?;
-                for outpoint in replaced_outpoints.rev() {
-                    let outpoint_key = OutPointKey::from(&outpoint);
-                    let spent_output = state
-                        .stxos
-                        .try_get(rwtxn, &outpoint_key)?
-                        .ok_or(Error::NoStxo { outpoint })?;
-                    state.stxos.delete(rwtxn, &outpoint_key)?;
-                    state.utxos.put(
-                        rwtxn,
-                        &outpoint_key,
-                        &spent_output.output,
-                    )?;
-                    let () = state.bitnames.put_bitname_outpoint(
-                        rwtxn,
-                        &outpoint,
-                        &spent_output.output,
-                    )?;
-                }
-            }
-        }
         filled_txs.push(filled_tx);
         // delete UTXOs, last-to-first
         tx.outputs.iter().enumerate().rev().try_for_each(
@@ -980,17 +452,6 @@ pub fn disconnect_tip_body(
             if let Some(spent_output) =
                 state.stxos.try_get(rwtxn, &OutPointKey::from(outpoint))?
             {
-                let () =
-                    state.bitnames.put_reservation_outpoint_at_initial_height(
-                        rwtxn,
-                        outpoint,
-                        &spent_output.output,
-                    )?;
-                let () = state.bitnames.put_bitname_outpoint(
-                    rwtxn,
-                    outpoint,
-                    &spent_output.output,
-                )?;
                 state.stxos.delete(rwtxn, &OutPointKey::from(outpoint))?;
                 state.utxos.put(
                     rwtxn,
@@ -1029,7 +490,7 @@ pub fn disconnect_tip_body(
     let merkle_root = Body::compute_merkle_root(
         &body.coinbase,
         filled_txs.as_slice(),
-        &body.authorizations,
+        &body.witnesses,
     )?;
     if merkle_root != header.merkle_root {
         let err = Error::InvalidBody {
@@ -1037,9 +498,6 @@ pub fn disconnect_tip_body(
             computed: merkle_root,
         };
         return Err(err);
-    }
-    if height == 0 {
-        let _ = state.genesis_prev_main_height.delete(rwtxn, &())?;
     }
     // NOTE: the tip, height, and coinbase height are NOT rolled back
     // here; that happens after 2WPD is disconnected, in
@@ -1074,6 +532,3 @@ pub fn disconnect_tip_header(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod test;

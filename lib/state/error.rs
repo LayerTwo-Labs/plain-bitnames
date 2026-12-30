@@ -6,50 +6,11 @@ use sneed::{db::error as db, env::error as env, rwtxn::error as rwtxn};
 use thiserror::Error;
 use transitive::Transitive;
 
+pub use crate::state::names::NameError;
 use crate::types::{
-    AmountOverflowError, AmountUnderflowError, BitName as BitNameId, BlockHash,
-    M6id, MerkleRoot, OutPoint, Txid, Version, WithdrawalBundleError,
-    authorization,
+    AmountOverflowError, AmountUnderflowError, BlockHash, M6id, MerkleRoot,
+    OutPoint, Txid, Version, WithdrawalBundleError, authorization,
 };
-
-/// Errors related to BitNames
-#[allow(clippy::duplicated_attributes)]
-#[derive(Debug, Error, Transitive)]
-#[allow(clippy::duplicated_attributes)]
-#[transitive(from(db::Delete, db::Error))]
-#[transitive(from(db::Last, db::Error))]
-#[transitive(from(db::Put, db::Error))]
-#[transitive(from(db::TryGet, db::Error))]
-pub enum BitName {
-    #[error(transparent)]
-    Db(Box<db::Error>),
-    #[error("Missing BitName {bitname}")]
-    Missing { bitname: BitNameId },
-    #[error(
-        "Missing BitName data for {bitname} at block height {block_height}"
-    )]
-    MissingData {
-        bitname: BitNameId,
-        block_height: u32,
-    },
-    #[error("missing UTXO for incumbent BitName registration {bitname}")]
-    MissingRegistrationUtxo { bitname: BitNameId },
-    #[error("missing BitName reservation {txid}")]
-    MissingReservation { txid: Txid },
-    #[error("no BitNames to update")]
-    NoBitNamesToUpdate,
-    #[error(
-        "no spent BitName reservation matches the commitment for the \
-         registration of {bitname}"
-    )]
-    NoReservationForRegistration { bitname: BitNameId },
-}
-
-impl From<db::Error> for BitName {
-    fn from(err: db::Error) -> Self {
-        Self::Db(Box::new(err))
-    }
-}
 
 #[derive(Debug, Error)]
 #[error("utxo {outpoint} doesn't exist")]
@@ -137,8 +98,6 @@ impl From<db::Error> for ConnectWithdrawalBundleSubmitted {
 
 #[derive(Debug, Error)]
 pub enum ImmatureOutPoint {
-    #[error("immature BitName registration outpoint")]
-    BitNameRegistration,
     #[error("immature BitName reservation outpoint")]
     BitNameReservation,
     #[error("immature coinbase outpoint")]
@@ -173,7 +132,9 @@ pub enum InvalidHeader {
     from(db::Get, db::Error),
     from(db::IterInit, db::Error),
     from(db::IterItem, db::Error),
+    from(db::First, db::Error),
     from(db::Last, db::Error),
+    from(db::Len, db::Error),
     from(db::Put, db::Error),
     from(db::RangeInit, db::Error),
     from(db::TryGet, db::Error),
@@ -192,20 +153,10 @@ pub enum Error {
     Authorization(#[from] authorization::Error),
     #[error("bad coinbase output content")]
     BadCoinbaseOutputContent,
-    #[error("batch ICANN registration must spend at least one input")]
-    BatchIcannMissingInput,
-    #[error("batch ICANN registrations have sunset")]
-    BatchIcannSunset,
     #[error(transparent)]
-    BitName(#[from] BitName),
-    #[error("bitname {name_hash} already registered")]
-    BitNameAlreadyRegistered { name_hash: BitNameId },
+    BitName(#[from] NameError),
     #[error("expired BitName reservation {txid}")]
     BitNameReservationExpired { txid: Txid },
-    #[error(
-        "reservation for bitname {name_hash} is not older than the incumbent reservation"
-    )]
-    BitNameReservationNotOlder { name_hash: BitNameId },
     #[error("body too large")]
     BodyTooLarge,
     #[error("bundle too heavy {weight} > {max_weight}")]
@@ -220,16 +171,10 @@ pub enum Error {
     ConnectWithdrawalBundleSubmitted(#[from] ConnectWithdrawalBundleSubmitted),
     #[error(transparent)]
     Db(Box<sneed::Error>),
-    #[error("duplicate name in batch ICANN registration: {plain_name}")]
-    DuplicateBatchIcannName { plain_name: String },
     #[error("failed to fill tx output contents: invalid transaction")]
     FillTxOutputContentsFailed,
-    #[error("invalid ICANN name: {plain_name}")]
-    IcannNameInvalid { plain_name: String },
     #[error(transparent)]
     ImmatureOutPoint(#[from] ImmatureOutPoint),
-    #[error("Invalid Batch ICANN registration signature")]
-    InvalidBatchIcannRegistrationSignature,
     #[error(
         "Incompatible DB version ({}). Please clear the DB (`{}`) and re-sync",
         .version,
@@ -261,13 +206,6 @@ pub enum Error {
     NoWithdrawalBundleEventBlock,
     #[error(transparent)]
     PendingWithdrawalBundleUnknown(#[from] PendingWithdrawalBundleUnknown),
-    #[error(
-        "unbalanced BitNames: {n_bitname_inputs} BitName inputs, {n_bitname_outputs} BitName outputs"
-    )]
-    UnbalancedBitNames {
-        n_bitname_inputs: usize,
-        n_bitname_outputs: usize,
-    },
     #[error(
         "unbalanced reservations: {n_reservation_inputs} reservation inputs, {n_reservation_outputs} reservation outputs"
     )]
@@ -308,6 +246,10 @@ pub enum Error {
         "wrong number of authorizations: expected {expected}, but received {received}"
     )]
     WrongNumberOfAuthorizations { expected: usize, received: usize },
+    #[error(
+        "expected signatures for {expected} transactions, but received {received}"
+    )]
+    WrongNumberOfWitnesses { expected: usize, received: usize },
     #[error("wrong public key for address")]
     WrongPubKeyForAddress,
 }

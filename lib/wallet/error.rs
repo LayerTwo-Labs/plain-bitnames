@@ -8,7 +8,7 @@ use transitive::Transitive;
 
 use crate::{
     types::{
-        Address, AmountOverflowError, AmountUnderflowError, Version,
+        AmountOverflowError, AmountUnderflowError, Version,
         ecies::error as ecies, keys::CompressedPublicKey,
     },
     wallet::bip32,
@@ -113,10 +113,10 @@ pub enum Error {
         .db_path.display()
     )]
     IncompatibleVersion { version: Version, db_path: PathBuf },
+    #[error("invalid name")]
+    PlainName(#[from] crate::types::name::PlainNameError),
     #[error("io error")]
     Io(#[from] std::io::Error),
-    #[error("no index for address {address}")]
-    NoIndex { address: Address },
     #[error("no transfer destination")]
     NoTransferDestination,
     #[error(transparent)]
@@ -125,8 +125,6 @@ pub enum Error {
     NoBitnameReservation { plain_name: String },
     #[error("not enough funds")]
     NotEnoughFunds,
-    #[error("utxo does not exist")]
-    NoUtxo,
     #[error("failed to parse mnemonic seed phrase")]
     ParseMnemonic(#[from] bip39::ErrorKind),
     #[error(transparent)]

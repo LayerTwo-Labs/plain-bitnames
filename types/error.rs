@@ -47,12 +47,8 @@ pub mod signature {
 pub enum Authorization {
     #[error("borsh serialization error")]
     BorshSerialize(#[from] borsh::io::Error),
-    #[error("not enough authorizations")]
-    NotEnoughAuthorizations,
     #[error("signature verification error")]
     SignatureVerification(#[from] frost_ristretto255::Error),
-    #[error("too many authorizations")]
-    TooManyAuthorizations,
     #[error(
         "wrong key for address: address = {address},
              hash(verifying_key) = {hash_verifying_key}"
@@ -133,6 +129,8 @@ pub use withdrawal_bundle::Error as WithdrawalBundle;
 pub enum ParseAddress {
     #[error("bs58 error")]
     Bs58(#[from] bitcoin::base58::InvalidCharacterError),
+    #[error("unknown format for a deposit to a BitName")]
+    UnknownNameFormat,
     #[error("wrong address length {0} != 20")]
     WrongLength(usize),
 }

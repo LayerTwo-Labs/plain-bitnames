@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
@@ -14,16 +13,18 @@ use heed::{
     types::{Bytes, SerdeBincode, Str, U8, U32},
 };
 use rayon::prelude::ParallelSliceMut;
+use serde::{Deserialize, Serialize};
 use sneed::{DbError, Env, UnitKey};
 use tokio_stream::{StreamMap, wrappers::WatchStream};
+use utoipa::ToSchema;
 
 use crate::{
     types::{
-        Address, AmountOverflowError, AuthorizedTransaction,
-        BitcoinOutputContent, CoinbaseTxid, FilledOutput, GetValue, Hash,
-        InPoint, MutableBitNameData, OutPoint, OutPointKey, Output,
-        OutputContent, SpentOutput, THIS_SIDECHAIN, Transaction, TxData, Txid,
-        VERSION, Version, WithdrawalOutputContent,
+        Address, AmountOverflowError, BitNameSeqId, BitcoinOutputContent,
+        BlockHash, CoinOwner, CoinVersion, CoinbaseTxid, FilledOutput,
+        GetValue, Hash, InPoint, OutPoint, OutPointKey, Output, OutputContent,
+        SpentOutput, THIS_SIDECHAIN, Transaction, TxData, Txid, VERSION,
+        Version, WithdrawalOutputContent,
         authorization::{
             self, Authorization, Signature, SigningKey, VerifyingKey,
             get_address, rand_core::CryptoRng,
@@ -33,8 +34,12 @@ use crate::{
         ecies,
         hashes::BitName,
         keys::{PublicKey, SecretKey},
+        name::{RevealedName, check_plain_name, name_hash},
         state::BitNameReservationPosition,
-        transaction::outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
+        transaction::{
+            NameSignature, PartialTransaction,
+            outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
+        },
         wallet::Balance,
     },
     util::Watchable,
@@ -49,6 +54,35 @@ pub struct WalletEnv;
 
 type DatabaseUnique<KC, DC> = sneed::DatabaseUnique<KC, DC, WalletEnv>;
 type RoTxn<'a> = sneed::RoTxn<'a, heed::AnyTls, WalletEnv>;
+
+/// What a wallet has to do with a BitName
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    Serialize,
+    ToSchema,
+)]
+pub enum NameRole {
+    /// This wallet has the live key
+    Owner,
+    /// This wallet has the live key of a member
+    Member,
+    /// This wallet has the live key of the vault or a friend
+    VaultOrFriend,
+}
+
+/// Up to where a wallet has looked for its BitNames
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NameScan {
+    pub tip: BlockHash,
+    pub last_id: BitNameSeqId,
+}
 
 #[derive(Clone)]
 pub struct Wallet {
@@ -74,6 +108,12 @@ pub struct Wallet {
     index_to_pubkey: DatabaseUnique<U32<BigEndian>, SerdeBincode<PublicKey>>,
     /// Associates BitNames with plaintext names
     known_bitnames: DatabaseUnique<SerdeBincode<BitName>, Str>,
+    /// BitNames that this wallet has something to do with
+    names: DatabaseUnique<U32<BigEndian>, SerdeBincode<NameRole>>,
+    name_scan: DatabaseUnique<UnitKey, SerdeBincode<NameScan>>,
+    /// Payloads of this wallet's BitNames by their hash, so that they can be
+    /// sent again
+    payloads: DatabaseUnique<SerdeBincode<Hash>, Bytes>,
     /// Map each public key to it's index
     pubkey_to_index: DatabaseUnique<SerdeBincode<PublicKey>, U32<BigEndian>>,
     // Seed is always [u8; 64], but due to serde not implementing serialize
@@ -85,8 +125,27 @@ pub struct Wallet {
     _version: DatabaseUnique<UnitKey, SerdeBincode<Version>>,
 }
 
+/// Whether the wallet can use a coin without waiting or asking anyone
+fn can_spend_freely(
+    owner: &CoinOwner,
+    names: &BTreeMap<BitNameSeqId, NameRole>,
+) -> bool {
+    match owner {
+        CoinOwner::Address(_) => true,
+        CoinOwner::Name {
+            id,
+            version: CoinVersion::Spending,
+        } => names.get(id) == Some(&NameRole::Owner),
+        CoinOwner::Name {
+            id: _,
+            version:
+                CoinVersion::Savings | CoinVersion::WithdrawalWaiting { .. },
+        } => false,
+    }
+}
+
 impl Wallet {
-    pub const NUM_DBS: u32 = 13;
+    pub const NUM_DBS: u32 = 16;
 
     pub fn new(path: &Path) -> Result<Self, Error> {
         std::fs::create_dir_all(path)?;
@@ -102,7 +161,7 @@ impl Wallet {
             let mut env_open_options =
                 heed::EnvOpenOptions::new().read_txn_without_tls();
             env_open_options
-                .map_size(10 * 1024 * 1024) // 10MB
+                .map_size(64 * 1024 * 1024) // 64MB
                 .max_dbs(Self::NUM_DBS);
             // Wallet durability flags:
             // - WRITE_MAP reduces copy overhead for writes.
@@ -147,6 +206,9 @@ impl Wallet {
             DatabaseUnique::create(&env, &mut rwtxn, "index_to_pubkey")?;
         let known_bitnames =
             DatabaseUnique::create(&env, &mut rwtxn, "known_bitnames")?;
+        let names = DatabaseUnique::create(&env, &mut rwtxn, "names")?;
+        let name_scan = DatabaseUnique::create(&env, &mut rwtxn, "name_scan")?;
+        let payloads = DatabaseUnique::create(&env, &mut rwtxn, "payloads")?;
         let pubkey_to_index =
             DatabaseUnique::create(&env, &mut rwtxn, "pubkey_to_index")?;
         let seed_db = DatabaseUnique::create(&env, &mut rwtxn, "seed")?;
@@ -158,7 +220,7 @@ impl Wallet {
                 if db_version
                     < Version {
                         major: 0,
-                        minor: 19,
+                        minor: 22,
                         patch: 0,
                     } =>
             {
@@ -181,6 +243,9 @@ impl Wallet {
             index_to_address,
             index_to_pubkey,
             known_bitnames,
+            names,
+            name_scan,
+            payloads,
             pubkey_to_index,
             seed: seed_db,
             stxos,
@@ -353,12 +418,127 @@ impl Wallet {
         Ok(xpubkey)
     }
 
+    /// Keys that this wallet can sign for BitNames with, and the next `lookahead`
+    /// ones that it would use. A wallet that was restored from its seed finds
+    /// its names with these.
+    pub fn owner_keys(
+        &self,
+        lookahead: u32,
+    ) -> Result<HashMap<[u8; 32], u32>, Error> {
+        let rotxn = self.env.read_txn()?;
+        let mut res: HashMap<[u8; 32], u32> = self
+            .index_to_pubkey
+            .iter(&rotxn)?
+            .map(|(index, key)| Ok((key.compress().0.to_bytes(), index)))
+            .collect()?;
+        if !self.has_seed()? {
+            return Ok(res);
+        }
+        let next = self
+            .index_to_pubkey
+            .last(&rotxn)?
+            .map_or(0, |(index, _)| index + 1);
+        for index in next..next.saturating_add(lookahead) {
+            let xpub = self.get_xsecret_key(&rotxn, index)?.xpub();
+            let key = PublicKey(xpub.pubkey);
+            res.insert(key.compress().0.to_bytes(), index);
+        }
+        Ok(res)
+    }
+
+    /// Make sure that every key up to `index` is in the wallet
+    pub fn generate_owner_keys_through(&self, index: u32) -> Result<(), Error> {
+        loop {
+            let last = {
+                let rotxn = self.env.read_txn()?;
+                self.index_to_pubkey.last(&rotxn)?.map(|(last, _)| last)
+            };
+            if last.is_some_and(|last| last >= index) {
+                return Ok(());
+            }
+            self.get_new_xpubkey()?;
+        }
+    }
+
+    /// Whether this wallet has the secret key for `key`
+    pub fn has_pubkey(&self, key: &PublicKey) -> Result<bool, Error> {
+        let rotxn = self.env.read_txn()?;
+        Ok(self.pubkey_to_index.try_get(&rotxn, key)?.is_some())
+    }
+
+    pub fn name_scan(&self) -> Result<Option<NameScan>, Error> {
+        let rotxn = self.env.read_txn()?;
+        Ok(self.name_scan.try_get(&rotxn, &())?)
+    }
+
+    /// BitNames that this wallet has something to do with
+    pub fn names(&self) -> Result<BTreeMap<BitNameSeqId, NameRole>, Error> {
+        let rotxn = self.env.read_txn()?;
+        let names = self
+            .names
+            .iter(&rotxn)?
+            .map(|(id, role)| Ok((BitNameSeqId::new(id), role)))
+            .collect()?;
+        Ok(names)
+    }
+
+    pub fn set_names(
+        &self,
+        names: &BTreeMap<BitNameSeqId, NameRole>,
+        scan: &NameScan,
+    ) -> Result<(), Error> {
+        let mut rwtxn = self.env.write_txn()?;
+        let old: Vec<u32> = self.names.iter_keys(&rwtxn)?.collect()?;
+        for id in old {
+            if !names.contains_key(&BitNameSeqId::new(id)) {
+                self.names.delete(&mut rwtxn, &id)?;
+            }
+        }
+        for (id, role) in names {
+            self.names.put(&mut rwtxn, &id.to_u32(), role)?;
+        }
+        self.name_scan.put(&mut rwtxn, &(), scan)?;
+        rwtxn.commit()?;
+        Ok(())
+    }
+
+    /// Remember the text of a name
+    pub fn put_plain_name(&self, plain_name: &str) -> Result<(), Error> {
+        let mut rwtxn = self.env.write_txn()?;
+        self.known_bitnames.put(
+            &mut rwtxn,
+            &name_hash(plain_name),
+            &plain_name.to_ascii_lowercase(),
+        )?;
+        rwtxn.commit()?;
+        Ok(())
+    }
+
+    /// Keep a payload, in order to send it again
+    pub fn put_payload(&self, payload: &[u8]) -> Result<Hash, Error> {
+        let hash = blake3::hash(payload).into();
+        let mut rwtxn = self.env.write_txn()?;
+        self.payloads.put(&mut rwtxn, &hash, payload)?;
+        rwtxn.commit()?;
+        Ok(hash)
+    }
+
+    pub fn get_payload(&self, hash: &Hash) -> Result<Option<Vec<u8>>, Error> {
+        let rotxn = self.env.read_txn()?;
+        let payload = self.payloads.try_get(&rotxn, hash)?;
+        Ok(payload.map(<[u8]>::to_vec))
+    }
+
     /// Overwrite the seed, or set it if it does not already exist.
     pub fn overwrite_seed(&self, seed: &[u8; 64]) -> Result<(), Error> {
         let mut rwtxn = self.env.write_txn()?;
         self.seed.put(&mut rwtxn, &0, seed)?;
         self.address_to_index.clear(&mut rwtxn)?;
         self.index_to_address.clear(&mut rwtxn)?;
+        self.pubkey_to_index.clear(&mut rwtxn)?;
+        self.index_to_pubkey.clear(&mut rwtxn)?;
+        self.names.clear(&mut rwtxn)?;
+        self.name_scan.clear(&mut rwtxn)?;
         self.utxos.clear(&mut rwtxn)?;
         self.stxos.clear(&mut rwtxn)?;
         self.bitname_reservations.clear(&mut rwtxn)?;
@@ -477,30 +657,12 @@ impl Wallet {
         Ok(Transaction::new(inputs.into(), outputs.into()))
     }
 
+    /// Pay each destination, and pay the change to a new address
     pub fn create_transfer(
         &self,
         spend_height: u32,
         main_height: u32,
-        address: Address,
-        value: bitcoin::Amount,
-        fee: bitcoin::Amount,
-        memo: Option<Vec<u8>>,
-    ) -> Result<Transaction, Error> {
-        self.create_transaction_many(
-            spend_height,
-            main_height,
-            &BTreeMap::from([(address, value)]),
-            fee,
-            memo,
-        )
-    }
-
-    /// Pay each address in `dests`, and pay the change to a new address
-    pub fn create_transaction_many(
-        &self,
-        spend_height: u32,
-        main_height: u32,
-        dests: &BTreeMap<Address, bitcoin::Amount>,
+        dests: &[(CoinOwner, bitcoin::Amount)],
         fee: bitcoin::Amount,
         memo: Option<Vec<u8>>,
     ) -> Result<Transaction, Error> {
@@ -508,8 +670,8 @@ impl Wallet {
             return Err(Error::NoTransferDestination);
         }
         let value = dests
-            .values()
-            .try_fold(bitcoin::Amount::ZERO, |total, value| {
+            .iter()
+            .try_fold(bitcoin::Amount::ZERO, |total, (_, value)| {
                 total.checked_add(*value)
             })
             .ok_or(AmountOverflowError)?;
@@ -522,10 +684,11 @@ impl Wallet {
         let inputs = coins.into_keys().collect::<Vec<_>>();
         let mut outputs: Vec<Output> = dests
             .iter()
-            .map(|(address, value)| Output {
-                address: *address,
-                content: OutputContent::Bitcoin(BitcoinOutputContent(*value)),
-                memo: Vec::new(),
+            .map(|(owner, value)| {
+                Output::new(
+                    *owner,
+                    OutputContent::Bitcoin(BitcoinOutputContent(*value)),
+                )
             })
             .collect();
         if change != Amount::ZERO {
@@ -535,10 +698,42 @@ impl Wallet {
             ))
         }
         Ok(Transaction {
-            inputs: inputs.into(),
-            outputs: outputs.into(),
-            data: None,
             memo: memo.unwrap_or_default(),
+            ..Transaction::new(inputs.into(), outputs.into())
+        })
+    }
+
+    /// The address of the last output if it belongs to this wallet, or else a
+    /// new one
+    fn last_own_address(&self, tx: &Transaction) -> Result<Address, Error> {
+        if let Some(address) = tx
+            .outputs
+            .as_slice()
+            .last()
+            .and_then(|output| output.owner.address())
+        {
+            let rotxn = self.env.read_txn()?;
+            if self.address_to_index.try_get(&rotxn, &address)?.is_some() {
+                return Ok(address);
+            }
+        }
+        self.get_new_address()
+    }
+
+    /// The reserved name and its nonce, for a reservation that belongs to
+    /// `address`
+    fn reveal_name(
+        &self,
+        rotxn: &RoTxn,
+        address: &Address,
+        plain_name: &str,
+    ) -> Result<RevealedName, Error> {
+        let signing_key = self.get_tx_signing_key_for_addr(rotxn, address)?;
+        let hmac_key = blake3::hash(signing_key.to_scalar().as_bytes()).into();
+        let name_hash = name_hash(plain_name);
+        Ok(RevealedName {
+            name_hash,
+            nonce: blake3::keyed_hash(&hmac_key, &name_hash.0).into(),
         })
     }
 
@@ -554,44 +749,32 @@ impl Wallet {
             tx.is_regular() || tx.is_reservation(),
             "this function only accepts a regular or bitname reservation tx"
         );
-        // address for the reservation output
-        let reservation_addr =
-            // if the tx is already bitname reservation,
-            // re-use the reservation address
-            if tx.is_reservation() {
-                tx.reservation_outputs().next_back()
-                    .expect("A bitname reservation tx must have at least one reservation output")
-                    .address
-            }
-            // if the last output is owned by this wallet, then use
-            // the address associated with the last output
-            else if let Some(last_output) = tx.outputs.as_slice().last() {
-                let last_output_addr = last_output.address;
-                let rotxn = self.env.read_txn()?;
-                if self.address_to_index.try_get(&rotxn, &last_output_addr)?.is_some() {
-                    last_output_addr
-                } else {
-                    self.get_new_address()?
-                }
-            } else {
-                self.get_new_address()?
-            };
-        let rotxn = self.env.read_txn()?;
-        let reservation_signing_key =
-            self.get_tx_signing_key_for_addr(&rotxn, &reservation_addr)?;
-        let name_hash: Hash = blake3::hash(plain_name.as_bytes()).into();
-        let bitname = BitName(name_hash);
-        let reservation_hmac_key =
-            blake3::hash(reservation_signing_key.to_scalar().as_bytes()).into();
-        let nonce =
-            blake3::keyed_hash(&reservation_hmac_key, &name_hash).into();
-        // hmac(nonce, name_hash)
-        let commitment = blake3::keyed_hash(&nonce, &name_hash).into();
+        let plain_name = &plain_name.to_ascii_lowercase();
+        let () = check_plain_name(plain_name)?;
+        // if the tx is already a reservation, re-use its address
+        let reserved_address = tx
+            .is_reservation()
+            .then(|| tx.reservation_outputs().next_back())
+            .flatten()
+            .and_then(|output| output.owner.address());
+        let reservation_addr = match reserved_address {
+            Some(address) => address,
+            None => self.last_own_address(tx)?,
+        };
+        let commitment = {
+            let rotxn = self.env.read_txn()?;
+            self.reveal_name(&rotxn, &reservation_addr, plain_name)?
+                .commitment()
+        };
         // store reservation data
         let mut rwtxn = self.env.write_txn()?;
         self.bitname_reservations
             .put(&mut rwtxn, &commitment, plain_name)?;
-        self.known_bitnames.put(&mut rwtxn, &bitname, plain_name)?;
+        self.known_bitnames.put(
+            &mut rwtxn,
+            &name_hash(plain_name),
+            plain_name,
+        )?;
         rwtxn.commit()?;
         // if the tx is regular, add a reservation output
         if tx.is_regular() {
@@ -605,36 +788,13 @@ impl Wallet {
         Ok(())
     }
 
-    /// given a regular transaction, add a bitname registration.
-    /// panics if the tx is not regular.
-    /// returns an error if there is no corresponding reservation utxo
-    /// does not modify the tx if there is no corresponding reservation utxo.
-    pub fn register_bitname(
+    /// Find the oldest coin that reserves a name and can be used now
+    pub fn find_reservation(
         &self,
-        tx: &mut Transaction,
         plain_name: &str,
-        bitname_data: Cow<MutableBitNameData>,
         spend_height: u32,
         main_height: u32,
-    ) -> Result<(), Error> {
-        assert!(tx.is_regular(), "this function only accepts a regular tx");
-        // address for the registration output
-        let registration_addr =
-            // if the last output is owned by this wallet, then use
-            // the address associated with the last output
-            if let Some(last_output) = tx.outputs.as_slice().last() {
-                let last_output_addr = last_output.address;
-                let rotxn = self.env.read_txn()?;
-                if self.address_to_index.try_get(&rotxn, &last_output_addr)?.is_some() {
-                    last_output_addr
-                } else {
-                    self.get_new_address()?
-                }
-            } else {
-                self.get_new_address()?
-            };
-        let name_hash: Hash = blake3::hash(plain_name.as_bytes()).into();
-        let bitname = BitName(name_hash);
+    ) -> Result<(OutPoint, RevealedName), Error> {
         // Search for the oldest valid reservation utxo by the following procedure:
         // For each reservation:
         // Ignore immature and expired reservations.
@@ -643,7 +803,7 @@ impl Wallet {
         // If the computed commitment is the same as the reservation commitment,
         // then use this utxo if it is older than the current candidate.
         struct ReservationOutpointInfo {
-            nonce: Hash,
+            name: RevealedName,
             outpoint: OutPoint,
             position: BitNameReservationPosition,
         }
@@ -672,16 +832,11 @@ impl Wallet {
             {
                 continue;
             }
-            let reservation_addr = filled_output.address;
-            let reservation_signing_key =
-                self.get_tx_signing_key_for_addr(&rotxn, &reservation_addr)?;
-            let reservation_hmac_key =
-                blake3::hash(reservation_signing_key.to_scalar().as_bytes())
-                    .into();
-            let nonce =
-                blake3::keyed_hash(&reservation_hmac_key, &name_hash).into();
-            // hmac(nonce, name_hash)
-            let commitment = blake3::keyed_hash(&nonce, &name_hash);
+            let Some(address) = filled_output.owner.address() else {
+                continue;
+            };
+            let name = self.reveal_name(&rotxn, &address, plain_name)?;
+            let commitment: blake3::Hash = name.commitment().into();
             // WARNING: This comparison MUST be done in constant time.
             // `blake3::Hash` handles this; DO NOT compare as byte arrays
             if commitment == *reservation_commitment {
@@ -702,31 +857,19 @@ impl Wallet {
                 if replace {
                     best_reservation_outpoint_info =
                         Some(ReservationOutpointInfo {
-                            nonce,
+                            name,
                             outpoint,
                             position: reservation_heights,
                         });
                 }
             }
         }
-        // store bitname data
-        let mut rwtxn = self.env.write_txn()?;
-        self.known_bitnames.put(&mut rwtxn, &bitname, plain_name)?;
-        rwtxn.commit()?;
-        let reservation_outpoint_info = best_reservation_outpoint_info
-            .ok_or_else(|| Error::NoBitnameReservation {
+        let info = best_reservation_outpoint_info.ok_or_else(|| {
+            Error::NoBitnameReservation {
                 plain_name: plain_name.to_owned(),
-            })?;
-        let registration_output =
-            Output::new(registration_addr, OutputContent::BitName);
-        tx.inputs.push(reservation_outpoint_info.outpoint);
-        tx.outputs.push(registration_output);
-        tx.data = Some(TxData::BitNameRegistration {
-            name_hash: bitname,
-            revealed_nonce: reservation_outpoint_info.nonce,
-            bitname_data: Box::new(bitname_data.into_owned()),
-        });
-        Ok(())
+            }
+        })?;
+        Ok((info.outpoint, info.name))
     }
 
     /// Select coins worth at least `value`, which will be spendable after the
@@ -738,6 +881,7 @@ impl Wallet {
         main_height: u32,
         value: bitcoin::Amount,
     ) -> Result<(bitcoin::Amount, HashMap<OutPoint, FilledOutput>), Error> {
+        let names = self.names()?;
         let rotxn = self.env.read_txn()?;
         let mut utxos: Vec<_> = self.utxos.iter(&rotxn)?.collect()?;
         // Parallel sort by value to accelerate coin selection on large wallets
@@ -770,7 +914,7 @@ impl Wallet {
                 | OutPoint::UnsuccessfulWithdrawal { .. } => (),
             }
             if output.content.is_withdrawal()
-                || output.is_bitname()
+                || !can_spend_freely(&output.owner, &names)
                 || output.is_reservation()
                 || output.get_value() == bitcoin::Amount::ZERO
             {
@@ -858,6 +1002,7 @@ impl Wallet {
 
     pub fn get_balance(&self) -> Result<Balance, Error> {
         let mut balance = Balance::default();
+        let names = self.names()?;
         let rotxn = self.env.read_txn()?;
         let () = self
             .utxos
@@ -870,7 +1015,9 @@ impl Wallet {
                     .total
                     .checked_add(value)
                     .ok_or(AmountOverflowError)?;
-                if !utxo.content.is_withdrawal() {
+                if !utxo.content.is_withdrawal()
+                    && can_spend_freely(&utxo.owner, &names)
+                {
                     balance.available = balance
                         .available
                         .checked_add(value)
@@ -925,24 +1072,6 @@ impl Wallet {
         Ok(stxos)
     }
 
-    /// get all owned bitname utxos
-    pub fn get_bitnames(
-        &self,
-    ) -> Result<HashMap<OutPoint, FilledOutput>, Error> {
-        let mut utxos = self.get_utxos()?;
-        utxos.retain(|_, output| output.is_bitname());
-        Ok(utxos)
-    }
-
-    /// get all spent bitname utxos
-    pub fn get_spent_bitnames(
-        &self,
-    ) -> Result<HashMap<OutPoint, SpentOutput>, Error> {
-        let mut stxos = self.get_stxos()?;
-        stxos.retain(|_, output| output.output.is_bitname());
-        Ok(stxos)
-    }
-
     pub fn get_addresses(&self) -> Result<HashSet<Address>, Error> {
         let rotxn = self.env.read_txn()?;
         let addresses: HashSet<_> = self
@@ -955,42 +1084,69 @@ impl Wallet {
         Ok(addresses)
     }
 
-    pub fn authorize<R>(
+    /// Add every signature that this wallet can make. `spent_utxos` are the
+    /// outputs that the inputs spend, and `name_keys` are the keys of the
+    /// BitNames that approve the transaction.
+    pub fn sign_partial<R>(
         &self,
         mut rng: R,
-        transaction: Transaction,
-    ) -> Result<AuthorizedTransaction, Error>
+        tx: &mut PartialTransaction,
+        spent_utxos: &[FilledOutput],
+        name_keys: &[PublicKey],
+    ) -> Result<(), Error>
     where
         R: CryptoRng,
     {
         let rotxn = self.env.read_txn()?;
-        let mut authorizations = vec![];
-        for input in &transaction.inputs {
-            let key = OutPointKey::from(input);
-            let spent_utxo =
-                self.utxos.try_get(&rotxn, &key)?.ok_or(Error::NoUtxo)?;
-            let index = self
-                .address_to_index
-                .try_get(&rotxn, &spent_utxo.address)
-                .map_err(DbError::from)?
-                .ok_or(Error::NoIndex {
-                    address: spent_utxo.address,
-                })?;
-            let tx_signing_key = self.get_tx_signing_key(&rotxn, index)?;
+        let addresses: HashSet<_> = spent_utxos
+            .iter()
+            .filter_map(|output| output.owner.address())
+            .collect();
+        for address in addresses {
+            let Some(index) =
+                self.address_to_index.try_get(&rotxn, &address)?
+            else {
+                continue;
+            };
+            let signing_key = self.get_tx_signing_key(&rotxn, index)?;
+            let verifying_key = VerifyingKey::from(&signing_key);
+            if tx
+                .authorizations
+                .iter()
+                .any(|signed| signed.verifying_key == verifying_key)
+            {
+                continue;
+            }
             let signature = authorization::sign_tx(
                 &mut rng,
-                &tx_signing_key,
-                &transaction,
+                &signing_key,
+                &tx.transaction,
             )?;
-            authorizations.push(Authorization {
-                verifying_key: VerifyingKey::from(&tx_signing_key),
+            tx.authorizations.push(Authorization {
+                verifying_key,
                 signature,
             });
         }
-        Ok(AuthorizedTransaction {
-            authorizations,
-            transaction,
-        })
+        for key in name_keys {
+            if tx.name_signatures.iter().any(|signed| signed.key == *key)
+                || self.pubkey_to_index.try_get(&rotxn, key)?.is_none()
+            {
+                continue;
+            }
+            let secret_key = self.get_secret_key_for_pubkey(&rotxn, key)?;
+            let signing_key = SigningKey::from_scalar(secret_key)
+                .expect("expected secret scalar to be non-zero");
+            let signature = authorization::sign_tx(
+                &mut rng,
+                &signing_key,
+                &tx.transaction,
+            )?;
+            tx.name_signatures.push(NameSignature {
+                key: *key,
+                signature,
+            });
+        }
+        Ok(())
     }
 
     /// Gets the latest generated address
@@ -1081,6 +1237,9 @@ impl Watchable<()> for Wallet {
             index_to_address,
             index_to_pubkey,
             known_bitnames,
+            names,
+            name_scan: _,
+            payloads: _,
             pubkey_to_index,
             stxos,
             utxos,
@@ -1093,6 +1252,7 @@ impl Watchable<()> for Wallet {
             index_to_address.watch().clone(),
             index_to_pubkey.watch().clone(),
             known_bitnames.watch().clone(),
+            names.watch().clone(),
             pubkey_to_index.watch().clone(),
             stxos.watch().clone(),
             utxos.watch().clone(),

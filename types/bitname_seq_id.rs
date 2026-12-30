@@ -14,11 +14,20 @@ use crate::error::ParseBitNameSeqId as ParseBitNameSeqIdError;
 pub struct BitNameSeqId(u32);
 
 impl BitNameSeqId {
+    /// 0 is never assigned. IDs start from 1.
+    pub const NONE: Self = Self(0);
+
+    pub const FIRST: Self = Self(1);
+
     /// Used for the 'human-readable' representation
     const DISPLAY_OFFSET: u32 = 23071990;
 
-    pub fn new(seq_id: u32) -> Self {
+    pub const fn new(seq_id: u32) -> Self {
         Self(seq_id)
+    }
+
+    pub const fn to_u32(self) -> u32 {
+        self.0
     }
 
     pub fn next(&self) -> Self {
@@ -153,7 +162,7 @@ impl<'de> Deserialize<'de> for BitNameSeqId {
     {
         use serde::de::Error as _;
         if deserializer.is_human_readable() {
-            let s = <&'de str as Deserialize<'de>>::deserialize(deserializer)?;
+            let s = String::deserialize(deserializer)?;
             s.parse().map_err(D::Error::custom)
         } else {
             <u32 as Deserialize<'de>>::deserialize(deserializer).map(Self)

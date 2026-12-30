@@ -6,6 +6,13 @@ use utoipa::ToSchema;
 
 use crate::{THIS_SIDECHAIN, error::ParseAddress as ParseAddressError};
 
+/// Add the `s{sidechain_number}_` prefix and a checksum postfix
+pub(crate) fn format_for_deposit(encoded: &str) -> String {
+    let prefix = format!("s{THIS_SIDECHAIN}_{encoded}_");
+    let prefix_digest = sha256::Hash::hash(prefix.as_bytes()).to_byte_array();
+    format!("{prefix}{}", const_hex::encode(&prefix_digest[..3]))
+}
+
 #[derive(
     BorshDeserialize,
     BorshSerialize,
@@ -31,10 +38,7 @@ impl Address {
 
     /// Format with `s{sidechain_number}_` prefix and a checksum postfix
     pub fn format_for_deposit(&self) -> String {
-        let prefix = format!("s{}_{}_", THIS_SIDECHAIN, self.as_base58());
-        let prefix_digest =
-            sha256::Hash::hash(prefix.as_bytes()).to_byte_array();
-        format!("{prefix}{}", const_hex::encode(&prefix_digest[..3]))
+        format_for_deposit(&self.as_base58())
     }
 }
 

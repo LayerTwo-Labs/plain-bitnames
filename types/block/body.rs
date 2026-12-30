@@ -7,7 +7,7 @@ use utoipa::ToSchema;
 
 use crate::{
     GetValue as _,
-    authorization::Authorization,
+    authorization::{Authorization, Signature},
     block::coinbase::Coinbase,
     error,
     hashes::{
@@ -105,11 +105,29 @@ impl merkle_cbt::merkle_tree::Merge for MergeFeeSizeTotal {
 // Complete binary merkle tree with annotated fee and canonical size totals
 type CbmtWithFeeTotal = merkle_cbt::CBMT<CbmtNode, MergeFeeSizeTotal>;
 
+/// Signatures for one transaction
+#[derive(
+    BorshSerialize, Clone, Debug, Default, Deserialize, Serialize, ToSchema,
+)]
+pub struct Witness {
+    /// One for each input that belongs to an address
+    pub authorizations: Vec<Authorization>,
+    /// One for each BitName that approves the transaction with a single key
+    pub name_signatures: Vec<Signature>,
+}
+
+impl Witness {
+    pub fn n_signatures(&self) -> usize {
+        self.authorizations.len() + self.name_signatures.len()
+    }
+}
+
 #[derive(BorshSerialize, Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub struct Body {
     pub coinbase: Coinbase,
     pub transactions: Vec<Transaction>,
-    pub authorizations: Vec<Authorization>,
+    /// One for each transaction
+    pub witnesses: Vec<Witness>,
 }
 
 impl Body {
@@ -117,22 +135,20 @@ impl Body {
         authorized_transactions: Vec<AuthorizedTransaction>,
         coinbase: Coinbase,
     ) -> Self {
-        let mut authorizations = Vec::with_capacity(
-            authorized_transactions
-                .iter()
-                .map(|t| t.transaction.inputs.len())
-                .sum(),
-        );
-        let mut transactions =
-            Vec::with_capacity(authorized_transactions.len());
-        for at in authorized_transactions.into_iter() {
-            authorizations.extend(at.authorizations);
-            transactions.push(at.transaction);
-        }
+        let (transactions, witnesses) = authorized_transactions
+            .into_iter()
+            .map(|tx| {
+                let witness = Witness {
+                    authorizations: tx.authorizations,
+                    name_signatures: tx.name_signatures,
+                };
+                (tx.transaction, witness)
+            })
+            .unzip();
         Self {
             coinbase,
             transactions,
-            authorizations,
+            witnesses,
         }
     }
 
@@ -140,19 +156,13 @@ impl Body {
     pub const MAX_SIZE: usize = 8 * 1024 * 1024;
 
     pub fn authorized_transactions(&self) -> Vec<AuthorizedTransaction> {
-        let mut authorizations_iter = self.authorizations.iter();
         self.transactions
             .iter()
-            .map(|tx| {
-                let mut authorizations = Vec::with_capacity(tx.inputs.len());
-                for _ in 0..tx.inputs.len() {
-                    let auth = authorizations_iter.next().unwrap();
-                    authorizations.push(auth.clone());
-                }
-                AuthorizedTransaction {
-                    transaction: tx.clone(),
-                    authorizations,
-                }
+            .zip(&self.witnesses)
+            .map(|(tx, witness)| AuthorizedTransaction {
+                transaction: tx.clone(),
+                authorizations: witness.authorizations.clone(),
+                name_signatures: witness.name_signatures.clone(),
             })
             .collect()
     }
@@ -160,7 +170,7 @@ impl Body {
     pub fn compute_merkle_root<FilledTx>(
         coinbase: &Coinbase,
         txs: &[FilledTx],
-        authorizations: &[Authorization],
+        witnesses: &[Witness],
     ) -> Result<MerkleRoot, error::ComputeMerkleRoot>
     where
         FilledTx: Borrow<FilledTransaction> + Sync,
@@ -245,14 +255,12 @@ impl Body {
         struct HashComponents {
             coinbase_commitment: CoinbaseMerkleRoot,
             txs_commitment: Hash,
-            authorizations_commitment: Hash,
+            witnesses_commitment: Hash,
         }
         let root = hashes::hash_with_scratch_buffer(&HashComponents {
             coinbase_commitment,
             txs_commitment,
-            authorizations_commitment: hashes::hash_with_scratch_buffer(
-                authorizations,
-            ),
+            witnesses_commitment: hashes::hash_with_scratch_buffer(witnesses),
         })
         .into();
         Ok(root)

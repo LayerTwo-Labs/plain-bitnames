@@ -7,7 +7,10 @@ use sneed::{
     env, rwtxn,
 };
 
-use crate::types::{AuthorizedTransaction, OutPoint, Txid, VERSION, Version};
+use crate::types::{
+    AuthorizedTransaction, BitNameSeqId, OutPoint, Transaction, Txid, VERSION,
+    Version, name::OpSigner,
+};
 
 #[allow(clippy::duplicated_attributes)]
 #[derive(thiserror::Error, transitive::Transitive, Debug)]
@@ -32,6 +35,11 @@ pub enum Error {
     IncompatibleVersion { version: Version, db_path: PathBuf },
     #[error("Missing transaction {0}")]
     MissingTransaction(Txid),
+    #[error(
+        "can't add transaction, because {txid} from the same signer is already \
+         waiting for BitName {id}"
+    )]
+    NameOpWaiting { id: BitNameSeqId, txid: Txid },
     #[error("can't add transaction, utxo double spent")]
     UtxoDoubleSpent,
 }
@@ -50,17 +58,28 @@ impl From<EnvError> for Error {
 
 #[derive(Clone)]
 pub struct MemPool {
+    /// Waiting operations on BitNames. There can be one from each signer, so
+    /// that a live key can't keep out the messages of friends.
+    name_ops: DatabaseUnique<
+        SerdeBincode<(BitNameSeqId, OpSigner)>,
+        SerdeBincode<Txid>,
+    >,
     pub transactions:
         DatabaseUnique<SerdeBincode<Txid>, SerdeBincode<AuthorizedTransaction>>,
     pub spent_utxos: DatabaseUnique<SerdeBincode<OutPoint>, SerdeBincode<Txid>>,
     _version: DatabaseUnique<UnitKey, SerdeBincode<Version>>,
 }
 
+fn name_op_slot(tx: &Transaction) -> Option<(BitNameSeqId, OpSigner)> {
+    tx.name_op()?.signer(&tx.approvals)
+}
+
 impl MemPool {
-    pub const NUM_DBS: u32 = 3;
+    pub const NUM_DBS: u32 = 4;
 
     pub fn new<Tls>(env: &sneed::Env<Tls>) -> Result<Self, Error> {
         let mut rwtxn = env.write_txn()?;
+        let name_ops = DatabaseUnique::create(env, &mut rwtxn, "name_ops")?;
         let transactions =
             DatabaseUnique::create(env, &mut rwtxn, "transactions")?;
         let spent_utxos =
@@ -72,7 +91,7 @@ impl MemPool {
                 if db_version
                     < Version {
                         major: 0,
-                        minor: 18,
+                        minor: 22,
                         patch: 0,
                     } =>
             {
@@ -86,6 +105,7 @@ impl MemPool {
         };
         rwtxn.commit()?;
         Ok(Self {
+            name_ops,
             transactions,
             spent_utxos,
             _version: version,
@@ -118,6 +138,14 @@ impl MemPool {
             if self.spent_utxos.try_get(txn, input)?.is_some() {
                 return Err(Error::UtxoDoubleSpent);
             }
+        }
+        if let Some(slot) = name_op_slot(&transaction.transaction) {
+            if let Some(txid) = self.name_ops.try_get(txn, &slot)? {
+                return Err(Error::NameOpWaiting { id: slot.0, txid });
+            }
+            self.name_ops.put(txn, &slot, &txid)?;
+        }
+        for input in &transaction.transaction.inputs {
             self.spent_utxos.put(txn, input, &txid)?;
         }
         self.transactions.put(txn, &txid, transaction)?;
@@ -129,6 +157,9 @@ impl MemPool {
         while let Some(txid) = pending_deletes.pop_front() {
             if let Some(tx) = self.transactions.try_get(rwtxn, &txid)? {
                 let () = self.delete_stxos(rwtxn, &tx.transaction.inputs)?;
+                if let Some(slot) = name_op_slot(&tx.transaction) {
+                    self.name_ops.delete(rwtxn, &slot)?;
+                }
                 self.transactions.delete(rwtxn, &txid)?;
                 for vout in 0..tx.transaction.outputs.len() {
                     let outpoint = OutPoint::Regular {

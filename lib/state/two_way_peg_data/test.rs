@@ -114,7 +114,7 @@ fn withdrawal_output(
     main_address: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
 ) -> FilledOutput {
     FilledOutput {
-        address: Address::ALL_ZEROS,
+        owner: Address::ALL_ZEROS.into(),
         content: FilledOutputContent::BitcoinWithdrawal(
             WithdrawalOutputContent {
                 value: bitcoin::Amount::from_sat(1000),
@@ -251,7 +251,7 @@ fn failed_bundle_recreates_spendable_outputs() -> anyhow::Result<()> {
         },
         spent_utxos: vec![recreated],
     };
-    let fee = state.validate_filled_transaction(&rwtxn, 0, &tx)?;
+    let fee = state.fill_transaction(&rwtxn, &tx.transaction)?.fee()?;
     anyhow::ensure!(fee == bitcoin::Amount::ZERO);
     rwtxn.commit()?;
     Ok(())
@@ -498,11 +498,11 @@ fn with_state_with_withdrawals<R>(
                 vout: 0,
             };
             let output = FilledOutput {
-                address: {
+                owner: {
                     let mut addr = [0u8; 20];
                     let idx = idx.to_be_bytes();
                     addr[..idx.len()].copy_from_slice(&idx);
-                    Address::from(addr)
+                    Address::from(addr).into()
                 },
                 content: FilledOutputContent::BitcoinWithdrawal(
                     WithdrawalOutputContent {
@@ -569,13 +569,13 @@ fn deposit_reorg_round_trips() -> anyhow::Result<()> {
     let empty_body = Body {
         coinbase: Coinbase::default(),
         transactions: Vec::new(),
-        authorizations: Vec::new(),
+        witnesses: Vec::new(),
     };
     let no_txs: &[FilledTransaction] = &[];
     let merkle_root = Body::compute_merkle_root(
         &empty_body.coinbase,
         no_txs,
-        &empty_body.authorizations,
+        &empty_body.witnesses,
     )?;
     let main0 = bitcoin::BlockHash::from_byte_array([10; 32]);
     let main_height0 = 99;
@@ -678,7 +678,7 @@ fn disconnect_two_deposit_blocks_restores_state() -> anyhow::Result<()> {
                 vout: 0,
             },
             output: FilledOutput {
-                address: Address([salt; 20]),
+                owner: Address([salt; 20]).into(),
                 content: FilledOutputContent::new_bitcoin_value(
                     bitcoin::Amount::from_sat(1000),
                 ),
