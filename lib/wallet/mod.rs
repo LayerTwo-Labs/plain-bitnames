@@ -4,7 +4,6 @@ use std::{
     path::Path,
 };
 
-use bip32ish::U31;
 use bitcoin::Amount;
 use fallible_iterator::FallibleIterator as _;
 use futures::{Stream, StreamExt};
@@ -22,12 +21,13 @@ use crate::{
         Address, AmountOverflowError, AuthorizedTransaction,
         BitcoinOutputContent, CoinbaseTxid, FilledOutput, GetValue, Hash,
         InPoint, MutableBitNameData, OutPoint, OutPointKey, Output,
-        OutputContent, SpentOutput, THIS_SIDECHAIN, Transaction, TxData, Txid,
-        VERSION, Version, WithdrawalOutputContent,
+        OutputContent, SpentOutput, Transaction, TxData, Txid, VERSION,
+        Version, WithdrawalOutputContent,
         authorization::{
             self, Authorization, Signature, SigningKey, VerifyingKey,
             get_address, rand_core::CryptoRng,
         },
+        bip32,
         bitname_data::XPublicKey,
         constants::{MAX_RESERVATION_AGE, MIN_RESERVATION_AGE},
         ecies,
@@ -40,7 +40,6 @@ use crate::{
     util::Watchable,
 };
 
-pub mod bip32;
 pub mod error;
 pub use error::Error;
 
@@ -195,30 +194,7 @@ impl Wallet {
         index: u32,
     ) -> Result<SigningKey, error::GetTxSigningKey> {
         let seed = self.seed.try_get(rotxn, &0)?.ok_or(error::NoSeed)?;
-        let mut xpriv = bip32::new_master_xpriv(seed);
-        // derive via path m/43'/1899'/0'/<SIDECHAIN_NUMBER>'/0'/0'/index
-        // (m / bip43 purpose / eCash Token / purpose (0) / sidechain number /
-        // account /  purpose (0) / index)
-        {
-            xpriv = xpriv.derive_hardened(U31::new(43).unwrap())?;
-            xpriv = xpriv.derive_hardened(U31::new(1899).unwrap())?;
-            xpriv = xpriv.derive_hardened(U31::new(0).unwrap())?;
-            xpriv = xpriv
-                .derive_hardened(U31::new(THIS_SIDECHAIN as u32).unwrap())?;
-            xpriv = xpriv.derive_hardened(U31::new(0).unwrap())?;
-            xpriv = xpriv.derive_hardened(U31::new(0).unwrap())?;
-            match bip32ish::ChildIndex::from(index) {
-                bip32ish::ChildIndex::Hardened { index } => {
-                    xpriv = xpriv.derive_hardened(index)?;
-                }
-                bip32ish::ChildIndex::NonHardened { index } => {
-                    xpriv = xpriv.derive_non_hardened(index)?;
-                }
-            }
-        }
-        let sk = SigningKey::from_scalar(xpriv.secret_scalar)
-            .expect("expected secret scalar to be non-zero");
-        Ok(sk)
+        Ok(bip32::derive_signing_key(seed, index)?)
     }
 
     /// Get the tx signing key that corresponds to the provided address
@@ -240,57 +216,13 @@ impl Wallet {
         Ok(signing_key)
     }
 
-    // Get master secret key
-    fn get_master_xsk(
-        &self,
-        rotxn: &RoTxn,
-    ) -> Result<bip32::Xpriv, error::GetSecretKey> {
-        let seed = self.seed.try_get(rotxn, &0)?.ok_or(error::NoSeed)?;
-        let mut xpriv = bip32::new_master_xpriv(seed);
-        // derive via path m/43'/1899'/0'/<SIDECHAIN_NUMBER>'/0'/1'
-        // (m / bip43 purpose / eCash Token / purpose (0) / sidechain number /
-        // account /  purpose (1))
-        {
-            xpriv = xpriv.derive_hardened(U31::new(43).unwrap())?;
-            xpriv = xpriv.derive_hardened(U31::new(1899).unwrap())?;
-            xpriv = xpriv.derive_hardened(U31::new(0).unwrap())?;
-            xpriv = xpriv
-                .derive_hardened(U31::new(THIS_SIDECHAIN as u32).unwrap())?;
-            xpriv = xpriv.derive_hardened(U31::new(0).unwrap())?;
-            xpriv = xpriv.derive_hardened(U31::new(1).unwrap())?;
-        }
-        Ok(xpriv)
-    }
-
     // Get master public key
     pub fn get_master_xpk(
         &self,
         rotxn: &RoTxn,
     ) -> Result<XPublicKey, error::GetSecretKey> {
-        let master_xsk = self.get_master_xsk(rotxn)?;
-        let master_xpk = master_xsk.xpub();
-        let master_xpk = XPublicKey {
-            pubkey: PublicKey(master_xpk.pubkey),
-            chaincode: master_xpk.chaincode.0,
-        };
-        Ok(master_xpk)
-    }
-
-    fn get_xsecret_key(
-        &self,
-        rotxn: &RoTxn,
-        index: u32,
-    ) -> Result<bip32::Xpriv, error::GetSecretKey> {
-        let mut xsk = self.get_master_xsk(rotxn)?;
-        match bip32ish::ChildIndex::from(index) {
-            bip32ish::ChildIndex::Hardened { index } => {
-                xsk = xsk.derive_hardened(index)?;
-            }
-            bip32ish::ChildIndex::NonHardened { index } => {
-                xsk = xsk.derive_non_hardened(index)?;
-            }
-        }
-        Ok(xsk)
+        let seed = self.seed.try_get(rotxn, &0)?.ok_or(error::NoSeed)?;
+        Ok(bip32::derive_master_encryption_xpubkey(seed)?)
     }
 
     /// Get the secret key that corresponds to the provided public key
@@ -304,8 +236,8 @@ impl Wallet {
                 cpk: pubkey.compress(),
             },
         )?;
-        let xsecret_key = self.get_xsecret_key(rotxn, pubkey_idx)?;
-        let secret_key = xsecret_key.secret_scalar;
+        let seed = self.seed.try_get(rotxn, &0)?.ok_or(error::NoSeed)?;
+        let secret_key = bip32::derive_encryption_secret_key(seed, pubkey_idx)?;
         // sanity check that secret key corresponds to pubkey
         {
             assert_eq!(*pubkey, PublicKey::from_secret_key(&secret_key));
@@ -337,14 +269,8 @@ impl Wallet {
             .last(&rwtxn)?
             .map(|(idx, _)| idx + 1)
             .unwrap_or(0);
-        let xsecret_key = self.get_xsecret_key(&rwtxn, next_index)?;
-        let xpubkey = {
-            let xpk = xsecret_key.xpub();
-            XPublicKey {
-                pubkey: PublicKey(xpk.pubkey),
-                chaincode: xpk.chaincode.0,
-            }
-        };
+        let seed = self.seed.try_get(&rwtxn, &0)?.ok_or(error::NoSeed)?;
+        let xpubkey = bip32::derive_encryption_xpubkey(seed, next_index)?;
         self.index_to_pubkey
             .put(&mut rwtxn, &next_index, &xpubkey.pubkey)?;
         self.pubkey_to_index

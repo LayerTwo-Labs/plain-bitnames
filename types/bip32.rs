@@ -1,5 +1,5 @@
 use bip32ish::{
-    Params,
+    Params, U31,
     codec::{self, Codec},
     digest::{
         self, KeyInit, Update,
@@ -11,8 +11,15 @@ use bip32ish::{
 use curve25519_dalek::Scalar;
 use thiserror::Error;
 
+use crate::{
+    THIS_SIDECHAIN,
+    authorization::SigningKey,
+    bitname_data::XPublicKey,
+    keys::{PublicKey, SecretKey},
+};
+
 #[derive(Clone, Debug)]
-pub(in crate::wallet) struct SecretExtra;
+struct SecretExtra;
 
 impl std::ops::Add for SecretExtra {
     type Output = Self;
@@ -23,7 +30,7 @@ impl std::ops::Add for SecretExtra {
     }
 }
 
-pub(in crate::wallet) struct SecretExtraCodec;
+struct SecretExtraCodec;
 
 impl Codec<SecretExtra> for SecretExtraCodec {
     type DecodeError = std::convert::Infallible;
@@ -47,7 +54,7 @@ impl Codec<SecretExtra> for SecretExtraCodec {
 }
 
 #[repr(transparent)]
-pub(in crate::wallet) struct Hasher<const PREFIX: bool>(blake3::Hasher);
+struct Hasher<const PREFIX: bool>(blake3::Hasher);
 
 impl<const PREFIX: bool> KeySizeUser for Hasher<PREFIX> {
     type KeySize = array::sizes::U32;
@@ -122,7 +129,7 @@ impl<const PREFIX: bool> FixedOutputAs<(Scalar, SecretExtra, ArrayN<u8, 32>)>
 }
 
 /// Marker for Bip32ish derivation over Ristretto25519
-pub(in crate::wallet) struct Ristretto255;
+struct Ristretto255;
 
 impl Params for Ristretto255 {
     type ChaincodeSize = array::sizes::U32;
@@ -148,15 +155,13 @@ impl Params for Ristretto255 {
     const MAX_DEPTH: usize = usize::MAX;
 }
 
-pub(in crate::wallet) type HardenedDeriveError =
-    bip32ish::HardenedDeriveError<Ristretto255>;
+type HardenedDeriveError = bip32ish::HardenedDeriveError<Ristretto255>;
 
-pub(in crate::wallet) type NonHardenedDeriveError =
-    bip32ish::NonHardenedDeriveError<Ristretto255>;
+type NonHardenedDeriveError = bip32ish::NonHardenedDeriveError<Ristretto255>;
 
-pub(in crate::wallet) type Xpriv = bip32ish::Xpriv<Ristretto255>;
+type Xpriv = bip32ish::Xpriv<Ristretto255>;
 
-pub(in crate::wallet) fn new_master_xpriv(seed: &[u8]) -> Xpriv {
+fn new_master_xpriv(seed: &[u8]) -> Xpriv {
     let mut hasher = blake3::Hasher::new_derive_key("BitNames seed");
     hasher.update(seed);
     let mut output_reader = hasher.finalize_xof();
@@ -169,7 +174,7 @@ pub(in crate::wallet) fn new_master_xpriv(seed: &[u8]) -> Xpriv {
 }
 
 #[derive(Debug, Error)]
-pub(in crate::wallet) enum Inner {
+enum Inner {
     #[error("bip32 hardened derivation error")]
     Hardened(#[from] HardenedDeriveError),
     #[error("bip32 non-hardened derivation error")]
@@ -179,7 +184,7 @@ pub(in crate::wallet) enum Inner {
 #[derive(Debug, Error)]
 #[error(transparent)]
 #[repr(transparent)]
-pub struct Error(pub(in crate::wallet) Inner);
+pub struct Error(Inner);
 
 impl<E> From<E> for Error
 where
@@ -188,4 +193,90 @@ where
     fn from(err: E) -> Self {
         Self(err.into())
     }
+}
+
+/// Purpose (sixth path component) of each kind of wallet key
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum KeyPurpose {
+    TxSigning = 0,
+    Encryption = 1,
+}
+
+/// Derive the extended secret key at
+/// m/43'/1899'/0'/<SIDECHAIN_NUMBER>'/0'/<purpose>'
+/// (m / bip43 purpose / eCash Token / purpose (0) / sidechain number /
+/// account / key purpose)
+fn derive_purpose_xpriv(
+    seed: &[u8],
+    purpose: KeyPurpose,
+) -> Result<Xpriv, Error> {
+    let mut xpriv = new_master_xpriv(seed);
+    xpriv = xpriv.derive_hardened(U31::new(43).unwrap())?;
+    xpriv = xpriv.derive_hardened(U31::new(1899).unwrap())?;
+    xpriv = xpriv.derive_hardened(U31::new(0).unwrap())?;
+    xpriv = xpriv.derive_hardened(U31::new(THIS_SIDECHAIN as u32).unwrap())?;
+    xpriv = xpriv.derive_hardened(U31::new(0).unwrap())?;
+    xpriv = xpriv.derive_hardened(U31::new(purpose as u32).unwrap())?;
+    Ok(xpriv)
+}
+
+fn derive_child(xpriv: Xpriv, index: u32) -> Result<Xpriv, Error> {
+    let child = match bip32ish::ChildIndex::from(index) {
+        bip32ish::ChildIndex::Hardened { index } => {
+            xpriv.derive_hardened(index)?
+        }
+        bip32ish::ChildIndex::NonHardened { index } => {
+            xpriv.derive_non_hardened(index)?
+        }
+    };
+    Ok(child)
+}
+
+fn to_xpubkey(xpriv: &Xpriv) -> XPublicKey {
+    let xpk = xpriv.xpub();
+    XPublicKey {
+        pubkey: PublicKey(xpk.pubkey),
+        chaincode: xpk.chaincode.0,
+    }
+}
+
+/// Derive the transaction signing key at `index` from a wallet seed
+pub fn derive_signing_key(
+    seed: &[u8],
+    index: u32,
+) -> Result<SigningKey, Error> {
+    let xpriv = derive_purpose_xpriv(seed, KeyPurpose::TxSigning)?;
+    let xpriv = derive_child(xpriv, index)?;
+    let sk = SigningKey::from_scalar(xpriv.secret_scalar)
+        .expect("expected secret scalar to be non-zero");
+    Ok(sk)
+}
+
+/// Derive the master encryption xpubkey from a wallet seed
+pub fn derive_master_encryption_xpubkey(
+    seed: &[u8],
+) -> Result<XPublicKey, Error> {
+    let xpriv = derive_purpose_xpriv(seed, KeyPurpose::Encryption)?;
+    Ok(to_xpubkey(&xpriv))
+}
+
+/// Derive the encryption xpubkey at `index` from a wallet seed
+pub fn derive_encryption_xpubkey(
+    seed: &[u8],
+    index: u32,
+) -> Result<XPublicKey, Error> {
+    let xpriv = derive_purpose_xpriv(seed, KeyPurpose::Encryption)?;
+    let xpriv = derive_child(xpriv, index)?;
+    Ok(to_xpubkey(&xpriv))
+}
+
+/// Derive the encryption secret key at `index` from a wallet seed
+pub fn derive_encryption_secret_key(
+    seed: &[u8],
+    index: u32,
+) -> Result<SecretKey, Error> {
+    let xpriv = derive_purpose_xpriv(seed, KeyPurpose::Encryption)?;
+    let xpriv = derive_child(xpriv, index)?;
+    Ok(xpriv.secret_scalar)
 }

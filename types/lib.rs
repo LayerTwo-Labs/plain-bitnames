@@ -12,6 +12,7 @@ mod address;
 pub use address::Address;
 pub mod authorization;
 pub use authorization::Authorization;
+pub mod bip32;
 pub mod bitname_data;
 pub use bitname_data::{
     BitNameData, BitNameDataUpdates, MutableBitNameData, Update,
