@@ -33,6 +33,7 @@ use crate::{
         ecies,
         hashes::BitName,
         keys::{PublicKey, SecretKey},
+        reservation,
         state::BitNameReservationPosition,
         transaction::outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
         wallet::Balance,
@@ -507,12 +508,8 @@ impl Wallet {
             self.get_tx_signing_key_for_addr(&rotxn, &reservation_addr)?;
         let name_hash: Hash = blake3::hash(plain_name.as_bytes()).into();
         let bitname = BitName(name_hash);
-        let reservation_hmac_key =
-            blake3::hash(reservation_signing_key.to_scalar().as_bytes()).into();
-        let nonce =
-            blake3::keyed_hash(&reservation_hmac_key, &name_hash).into();
-        // hmac(nonce, name_hash)
-        let commitment = blake3::keyed_hash(&nonce, &name_hash).into();
+        let nonce = reservation::nonce(reservation_signing_key, &name_hash);
+        let commitment = reservation::commitment(&nonce, &name_hash).into();
         // store reservation data
         let mut rwtxn = self.env.write_txn()?;
         self.bitname_reservations
@@ -601,13 +598,8 @@ impl Wallet {
             let reservation_addr = filled_output.address;
             let reservation_signing_key =
                 self.get_tx_signing_key_for_addr(&rotxn, &reservation_addr)?;
-            let reservation_hmac_key =
-                blake3::hash(reservation_signing_key.to_scalar().as_bytes())
-                    .into();
-            let nonce =
-                blake3::keyed_hash(&reservation_hmac_key, &name_hash).into();
-            // hmac(nonce, name_hash)
-            let commitment = blake3::keyed_hash(&nonce, &name_hash);
+            let nonce = reservation::nonce(reservation_signing_key, &name_hash);
+            let commitment = reservation::commitment(&nonce, &name_hash);
             // WARNING: This comparison MUST be done in constant time.
             // `blake3::Hash` handles this; DO NOT compare as byte arrays
             if commitment == *reservation_commitment {
