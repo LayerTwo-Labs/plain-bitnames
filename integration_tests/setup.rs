@@ -10,7 +10,7 @@ use bip300301_enforcer_integration_tests::{
     util::AbortOnDrop,
 };
 use bip300301_enforcer_lib::types::SidechainNumber;
-use futures::{TryFutureExt as _, channel::mpsc, future};
+use futures::{FutureExt as _, channel::mpsc, future};
 use plain_bitnames::types::{
     FilledOutput, FilledOutputContent, Network, PointedOutput,
 };
@@ -19,7 +19,7 @@ use plain_bitnames_app_rpc_api::{
 };
 use reserve_port::ReservedPort;
 use thiserror::Error;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 use crate::util::BitNamesApp;
 
@@ -134,17 +134,43 @@ impl PostSetup {
             ack: AckAllProposalsPolicy::ACK_ALL_PROPOSALS_POLICY_ALL,
             bundle: WithdrawalBundlePolicy::WITHDRAWAL_BUNDLE_POLICY_ALL,
         };
-        let ((), ()) = future::try_join(
-            self.rpc_client.mine(None).map_err(BmmError::from),
-            async {
-                sleep(Duration::from_secs(1)).await;
-                mine::mine::<Self>(post_setup, 1, mining_policy)
-                    .await
-                    .map_err(BmmError::from)
-            },
-        )
-        .await?;
-        Ok(())
+        // If the machine stalls, the node can miss the mainchain block, and
+        // then waits for the next one
+        const MINE_TIMEOUT: Duration = Duration::from_secs(15);
+        let old_tip = self.rpc_client.get_best_sidechain_block_hash().await?;
+        for _ in 0..3 {
+            let (res, ()) = future::try_join(
+                timeout(MINE_TIMEOUT, self.rpc_client.mine(None)).map(Ok),
+                async {
+                    sleep(Duration::from_secs(1)).await;
+                    mine::mine::<Self>(post_setup, 1, mining_policy)
+                        .await
+                        .map_err(BmmError::from)
+                },
+            )
+            .await?;
+            let is_missed = res.is_err();
+            if let Ok(res) = res {
+                let () = res?;
+            } else {
+                tracing::warn!("The node missed a mainchain block");
+                let () =
+                    mine::mine::<Self>(post_setup, 1, mining_policy).await?;
+            }
+            // The node can connect the block shortly after the call returns
+            for _ in 0..50 {
+                let tip =
+                    self.rpc_client.get_best_sidechain_block_hash().await?;
+                if tip != old_tip {
+                    return Ok(());
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            if !is_missed {
+                return Ok(());
+            }
+        }
+        Err(jsonrpsee::core::ClientError::RequestTimeout.into())
     }
 
     /// BMM blocks
