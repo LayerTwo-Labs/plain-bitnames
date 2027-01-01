@@ -60,10 +60,10 @@ pub const N_ADMIN_KEYS: usize = 9;
 /// networks, so nobody can sign for them.
 // PLACEHOLDER: the Admin keys haven't been chosen
 const PLACEHOLDER_ROWS_HASH: Hash =
-    hex!("0fbc04ad1608209dec6f02dc6830081d9367794164bd3152a66aa3dbebe41701");
+    hex!("63b65030be66b513a2be41a39effa5168448d61bcf4097b127eb31a551ad2085");
 /// BLAKE3 of the starting rows on regtest, where the Admin keys are public
 const REGTEST_ROWS_HASH: Hash =
-    hex!("265d5872b7d3b238fe57f603c43a9144393027616d573d1deebd02568dfdaaeb");
+    hex!("da2c54ed53e6a7d079d5dab40a4fcf4c036b098119349bc94e459ad3f76540d9");
 
 /// The starting list, if it has the expected hash
 pub fn starting_names(network: Network) -> Result<StartingNames, WrongHash> {

@@ -503,6 +503,9 @@ fn bitcoin_output(owner: impl Into<CoinOwner>, sats: u64) -> Output {
     )
 }
 
+/// Number of names in `res/names/plain_names.txt`
+const N_STARTING_NAMES: u32 = 2_178;
+
 #[test]
 fn starting_names() {
     let chain = Chain::new();
@@ -512,13 +515,13 @@ fn starting_names() {
     );
     assert_eq!(chain.row(3).vault(), Some(id(6)));
     assert_eq!(chain.row(12).owned_by(), Some(id(2)));
-    assert_eq!(chain.last_id(), 1_011);
+    assert_eq!(chain.last_id(), N_STARTING_NAMES);
     let rotxn = chain.env.read_txn().unwrap();
     let session = chain.state.names.view(&rotxn);
     assert_eq!(session.registered(id(500)).unwrap(), Some(1_000));
     // The index finds names after a restart too
     for _ in 0..2 {
-        for n in [1, 12, 1_011] {
+        for n in [1, 12, N_STARTING_NAMES] {
             let hash = session.get_row(id(n)).unwrap().name_hash;
             let row = session.row_by_name(&hash).unwrap().unwrap();
             assert_eq!(row.id, id(n));
@@ -531,7 +534,7 @@ fn starting_names() {
 fn register_and_update() {
     let mut chain = Chain::new();
     let alice = chain.register_key();
-    assert_eq!(alice, 1_012);
+    assert_eq!(alice, N_STARTING_NAMES + 1);
     assert_eq!(chain.stored(alice), StoredState::Unlocked);
     chain.run(set_payload(alice, 7), &[alice]);
     assert_eq!(chain.row(alice).payload_hash, [7; 32]);
