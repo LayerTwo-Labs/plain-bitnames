@@ -764,6 +764,11 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
         self.app.wallet.get_new_address().map_err(custom_err)
     }
 
+    async fn get_new_public_key(&self) -> RpcResult<PublicKey> {
+        let xpubkey = self.app.wallet.get_new_xpubkey().map_err(custom_err)?;
+        Ok(xpubkey.pubkey)
+    }
+
     async fn get_new_xpubkey(&self) -> RpcResult<XPublicKey> {
         self.app.wallet.get_new_xpubkey().map_err(custom_err)
     }

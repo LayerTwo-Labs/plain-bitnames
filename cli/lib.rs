@@ -142,6 +142,8 @@ pub enum Command {
     },
     /// Get a new address
     GetNewAddress,
+    /// Get a new public key, which can own a BitName. It starts with `bn-cpk1`.
+    GetNewPublicKey,
     /// Get a new extended public key
     GetNewXpubkey,
     /// Get all paymail
@@ -419,6 +421,10 @@ where
         Command::GetNewAddress => {
             let address = rpc_client.get_new_address().await?;
             format!("{address}")
+        }
+        Command::GetNewPublicKey => {
+            let key = rpc_client.get_new_public_key().await?;
+            format!("{key}")
         }
         Command::GetNewXpubkey => {
             let xpk = rpc_client.get_new_xpubkey().await?;

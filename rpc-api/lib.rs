@@ -751,6 +751,10 @@ pub mod wallet {
         #[method(name = "get_new_address")]
         async fn get_new_address(&self) -> RpcResult<Address>;
 
+        /// Get a new public key, which can own a BitName
+        #[method(name = "get_new_public_key")]
+        async fn get_new_public_key(&self) -> RpcResult<PublicKey>;
+
         /// Get new extended public key
         #[method(name = "get_new_xpubkey")]
         async fn get_new_xpubkey(&self) -> RpcResult<XPublicKey>;

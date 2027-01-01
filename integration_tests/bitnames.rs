@@ -433,7 +433,7 @@ async fn bitnames_task(
     anyhow::ensure!(details.waiting_withdrawals.is_empty());
 
     tracing::info!("Replacing the owner with the vault");
-    let new_key = alice.get_new_xpubkey().await?.pubkey;
+    let new_key = alice.get_new_public_key().await?;
     let op = NameOp::ChangeOwner {
         id: safe,
         owner: Owner::Key(new_key),
@@ -491,7 +491,7 @@ async fn icann_task(
     anyhow::ensure!(squatted.info.states.contains(&NameState::IcannFormatted));
 
     let assign = async |plain_name: &str| {
-        let key = rpc.get_new_xpubkey().await?.pubkey;
+        let key = rpc.get_new_public_key().await?;
         let op = NameOp::AssignIcann {
             plain_name: plain_name.to_owned(),
             setup: NameSetup::key(key),
