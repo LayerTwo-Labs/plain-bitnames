@@ -3,6 +3,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 
 use fallible_iterator::{FallibleIterator, IteratorExt as _};
@@ -1031,6 +1032,21 @@ where
         res.map_err(Error::MainchainAncestors)
     }
 
+    /// The miner can see its block on the mainchain before this node has handled
+    /// the same mainchain block. The block is then connected by the mainchain
+    /// event instead, so allow a moment for that.
+    async fn wait_for_tip(&self, block_hash: BlockHash) -> Result<bool, Error> {
+        const ATTEMPTS: usize = 20;
+        const INTERVAL: Duration = Duration::from_millis(100);
+        for _ in 0..ATTEMPTS {
+            if self.try_get_tip()? == Some(block_hash) {
+                return Ok(true);
+            }
+            tokio::time::sleep(INTERVAL).await;
+        }
+        Ok(false)
+    }
+
     /// Attempt to submit a block.
     /// Returns `Ok(true)` if the block was accepted successfully as the new tip.
     /// Returns `Ok(false)` if the block could not be submitted for some reason,
@@ -1123,7 +1139,9 @@ where
             block_hash,
             main_block_hash,
         };
-        if !self.task_handles.net.new_tip_ready_confirm(new_tip).await? {
+        if !self.task_handles.net.new_tip_ready_confirm(new_tip).await?
+            && !self.wait_for_tip(block_hash).await?
+        {
             tracing::warn!(%block_hash, "Not ready to reorg");
             return Ok(false);
         };
