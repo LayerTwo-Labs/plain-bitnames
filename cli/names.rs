@@ -247,7 +247,8 @@ pub enum NameCommand {
         #[arg(long)]
         fee_sats: Option<u64>,
     },
-    /// Reserve a BitName
+    /// Reserve a BitName. Endings such as .p2p, .bit and .ecash all mean the same
+    /// name, so they can be left out.
     ReserveBitname {
         plain_name: String,
         #[arg(long)]

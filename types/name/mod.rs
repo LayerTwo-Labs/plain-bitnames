@@ -19,7 +19,8 @@ pub use payload::{
     SECOND_BODY_SIZE, SECOND_PAYLOAD_SIZE, SecondPayload,
 };
 pub use plain::{
-    PlainName, PlainNameError, check_plain_name, is_icann_name, name_hash,
+    PlainName, PlainNameError, canonical_name, check_plain_name, is_icann_name,
+    name_hash, parse_plain_name,
 };
 pub use reference::{
     Destination, FriendRef, NameRef, OwnerRef, ParseNameRefError,

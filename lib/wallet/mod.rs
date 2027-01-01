@@ -35,7 +35,7 @@ use crate::{
         ecies,
         hashes::BitName,
         keys::{PublicKey, SecretKey},
-        name::{RevealedName, check_plain_name, name_hash},
+        name::{RevealedName, canonical_name, name_hash, parse_plain_name},
         state::BitNameReservationPosition,
         transaction::{
             NameSignature, PartialTransaction,
@@ -515,7 +515,7 @@ impl Wallet {
         self.known_bitnames.put(
             &mut rwtxn,
             &name_hash(plain_name),
-            &plain_name.to_ascii_lowercase(),
+            &canonical_name(plain_name),
         )?;
         rwtxn.commit()?;
         Ok(())
@@ -779,8 +779,7 @@ impl Wallet {
             tx.is_regular() || tx.is_reservation(),
             "this function only accepts a regular or bitname reservation tx"
         );
-        let plain_name = &plain_name.to_ascii_lowercase();
-        let () = check_plain_name(plain_name)?;
+        let plain_name = &parse_plain_name(plain_name)?;
         // if the tx is already a reservation, re-use its address
         let reserved_address = tx
             .is_reservation()

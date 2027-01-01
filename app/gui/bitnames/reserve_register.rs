@@ -21,7 +21,8 @@ impl Reserve {
     fn show(&mut self, app: Option<&App>, ui: &mut egui::Ui) {
         ui.label(
             "Reserving hides which name you want. Once the reservation is in \
-             a block, register the name.",
+             a block, register the name. Endings such as .p2p, .bit and .ecash \
+             all mean the same name, so you can leave them out.",
         );
         text_field(ui, "Name", "alice", &mut self.plain_name);
         text_field(ui, "Fee", "BTC", &mut self.fee);

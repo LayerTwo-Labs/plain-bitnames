@@ -13,7 +13,7 @@ use crate::{
     constants,
     name::{
         GroupKind, NameRow, NameSetup, PlainNameError, Slot, Status,
-        StoredState, UnitsNeeded, check_plain_name, name_hash,
+        StoredState, UnitsNeeded, canonical_name, check_plain_name, name_hash,
     },
 };
 
@@ -152,6 +152,8 @@ pub enum BuildError {
         name: String,
         source: PlainNameError,
     },
+    #[error("`{0}` has an ending that isn't part of the name, or capitals")]
+    NotCanonical(String),
     #[error("`{0}` is listed twice")]
     Duplicate(String),
     #[error("invalid key for `{0}`")]
@@ -194,6 +196,9 @@ pub fn build(
             name: name.clone(),
             source,
         })?;
+        if canonical_name(name) != *name {
+            return Err(BuildError::NotCanonical(name.clone()));
+        }
         if !seen.insert(name) {
             return Err(BuildError::Duplicate(name.clone()));
         }
@@ -226,6 +231,7 @@ mod test {
                 assert_eq!(row.id, BitNameSeqId::new(n));
                 let name = names.next().unwrap();
                 check_plain_name(name).unwrap();
+                assert_eq!(canonical_name(name), name);
                 assert_eq!(name_hash(name), row.name_hash);
             }
             assert_eq!(names.next(), None);

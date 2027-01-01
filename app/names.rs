@@ -14,8 +14,8 @@ use plain_bitnames::{
         name::{
             Change, Destination, FirstPayload, Friend, FriendRef, NameInfo,
             NameOp, NameRef, NameSetup, Owner, OwnerRef, PayloadFields,
-            PlainName, RecentChangeKind, SecondPayload, StoredState,
-            check_plain_name, name_hash, onion_address,
+            PlainName, RecentChangeKind, SecondPayload, StoredState, name_hash,
+            onion_address, parse_plain_name,
         },
         transaction::{
             PartialTransaction,
@@ -554,7 +554,7 @@ impl App {
         plain_name: &str,
         fee: Amount,
     ) -> Result<Txid, Error> {
-        let name = NameRef::Name(plain_name.to_ascii_lowercase());
+        let name = NameRef::Name(parse_plain_name(plain_name)?);
         if self.resolve_name(&name)?.is_some() {
             return Err(Error::NameTaken(plain_name.to_owned()));
         }
@@ -579,8 +579,7 @@ impl App {
         control: Control,
         fee: Amount,
     ) -> Result<SendResult, Error> {
-        let plain_name = plain_name.to_ascii_lowercase();
-        check_plain_name(&plain_name)?;
+        let plain_name = parse_plain_name(plain_name)?;
         let (spend_height, main_height) = self.next_heights()?;
         let (reservation, name) = self.wallet.find_reservation(
             &plain_name,
@@ -647,8 +646,7 @@ impl App {
         new_name: &str,
         fee: Amount,
     ) -> Result<SendResult, Error> {
-        let new_name = new_name.to_ascii_lowercase();
-        check_plain_name(&new_name)?;
+        let new_name = parse_plain_name(new_name)?;
         let (spend_height, main_height) = self.next_heights()?;
         let (reservation, name) = self.wallet.find_reservation(
             &new_name,

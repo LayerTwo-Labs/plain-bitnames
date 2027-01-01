@@ -238,7 +238,7 @@ async fn bitnames_task(
         alice,
         &nodes,
         &mut enforcer,
-        "alice",
+        "alice.bit",
         payload.clone(),
         Control::default(),
     )
@@ -253,6 +253,12 @@ async fn bitnames_task(
     anyhow::ensure!(details.info.row.id == id);
     anyhow::ensure!(details.info.states.contains(&NameState::New));
     anyhow::ensure!(details.onion.is_some());
+    // Every BitName ending means the same name
+    for other in ["alice.p2p", "Alice.ecash"] {
+        anyhow::ensure!(bob.bitname_id(name(other)).await? == Some(id));
+        let res = bob.reserve_bitname(other.to_owned(), Some(TX_FEE)).await;
+        anyhow::ensure!(res.is_err(), "{other} is taken: {res:?}");
+    }
 
     tracing::info!("Checking PayMail");
     let txid = bob

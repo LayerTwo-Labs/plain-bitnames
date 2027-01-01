@@ -6,7 +6,7 @@ use utoipa::{PartialSchema, ToSchema, openapi};
 
 use crate::{
     Address, BitNameSeqId, PublicKey,
-    name::{GroupKind, PlainNameError, check_plain_name},
+    name::{GroupKind, PlainNameError, parse_plain_name},
 };
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -17,7 +17,7 @@ pub struct ParseNameRefError {
 }
 
 /// An ID such as `1739-0129`, or a plaintext name. Text that looks like an ID
-/// is always an ID, unless it starts with `name:`.
+/// is always an ID, unless it starts with `name:` or has an ending.
 #[derive(
     Clone,
     Debug,
@@ -51,11 +51,11 @@ impl std::str::FromStr for NameRef {
                 s
             }
         };
-        let name = name.to_ascii_lowercase();
-        check_plain_name(&name).map_err(|source| ParseNameRefError {
-            text: s.to_owned(),
-            source,
-        })?;
+        let name =
+            parse_plain_name(name).map_err(|source| ParseNameRefError {
+                text: s.to_owned(),
+                source,
+            })?;
         Ok(Self::Name(name))
     }
 }
@@ -223,7 +223,6 @@ mod test {
             ("1739-0129", NameRef::Id(id)),
             ("alice", name("alice")),
             ("name:1739-0129", name("1739-0129")),
-            ("name:name:x", name("name:x")),
         ] {
             let parsed: NameRef = text.parse().unwrap();
             assert_eq!(parsed, expected);
@@ -237,6 +236,9 @@ mod test {
             }
         }
         assert_eq!("Alice".parse(), Ok(name("alice")));
+        assert_eq!("alice.bit".parse(), Ok(name("alice")));
+        // A name that looks like an ID can also be written with an ending
+        assert_eq!("1739-0129.p2p".parse(), Ok(name("1739-0129")));
         assert!("a b".parse::<Destination>().is_err());
         assert_eq!(
             "2-of-3:alice, 1739-0129,name:bob".parse(),
