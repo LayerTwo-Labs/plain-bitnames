@@ -259,6 +259,7 @@ async fn bitnames_task(
         let res = bob.reserve_bitname(other.to_owned(), Some(TX_FEE)).await;
         anyhow::ensure!(res.is_err(), "{other} is taken: {res:?}");
     }
+    anyhow::ensure!(bob.bitname_id(name("alice.bob")).await?.is_none());
 
     tracing::info!("Checking PayMail");
     let txid = bob

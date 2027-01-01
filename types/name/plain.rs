@@ -16,7 +16,8 @@ const BITNAME_ENDINGS: &[&str] = &[
 ];
 
 /// ICANN endings, one per line. Internationalized endings are in punycode.
-/// The list is frozen: endings that ICANN adds later aren't supported.
+/// The list is frozen: endings that ICANN adds later are ordinary parts of a
+/// name.
 static ICANN_ENDINGS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     include_str!("../../res/names/icann_endings.txt")
         .lines()
@@ -47,7 +48,7 @@ const MAX_ICANN_LABEL_LEN: usize = 63;
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum PlainNameError {
-    #[error("a name can't be empty")]
+    #[error("a name can't be empty, or have nothing before or after the dot")]
     Empty,
     #[error(
         "a name can have at most {MAX_NAME_LEN} characters, or \
@@ -56,10 +57,12 @@ pub enum PlainNameError {
     TooLong,
     #[error("names can only have the characters a-z, 0-9 and hyphen")]
     InvalidCharacter,
-    #[error("a name can't start or end with a hyphen")]
+    #[error(
+        "a name can't have a hyphen at the start, at the end, or next to a dot"
+    )]
     OuterHyphen,
-    #[error("`.{0}` isn't an ending that BitNames supports")]
-    UnknownEnding(String),
+    #[error("a name can have only one dot")]
+    TooManyDots,
     #[error("unknown suffix {0}")]
     UnknownSuffix(u8),
     #[error("malformed name field")]
@@ -70,32 +73,34 @@ pub enum PlainNameError {
     WrongHash,
 }
 
-/// Check the canonical form of a name: one label of a-z, 0-9 and hyphen, such
-/// as `alice`, which an ICANN ending can follow, as in `example.com`
+/// Check the canonical form of a name: a-z, 0-9 and hyphen, with at most one
+/// dot. An ending that is neither a BitName nor an ICANN one is just a part of
+/// the name, so `alice.bob` is an ordinary name, separate from `alice`.
 pub fn check_plain_name(name: &str) -> Result<(), PlainNameError> {
     let (label, ending) = match name.split_once('.') {
         Some((label, ending)) => (label, Some(ending)),
         None => (name, None),
     };
-    if label.is_empty() {
-        return Err(PlainNameError::Empty);
+    if ending.is_some_and(|ending| ending.contains('.')) {
+        return Err(PlainNameError::TooManyDots);
     }
-    if !label
-        .bytes()
-        .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
-    {
-        return Err(PlainNameError::InvalidCharacter);
+    for part in std::iter::once(label).chain(ending) {
+        if part.is_empty() {
+            return Err(PlainNameError::Empty);
+        }
+        if !part
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        {
+            return Err(PlainNameError::InvalidCharacter);
+        }
+        if part.starts_with('-') || part.ends_with('-') {
+            return Err(PlainNameError::OuterHyphen);
+        }
     }
-    if label.starts_with('-') || label.ends_with('-') {
-        return Err(PlainNameError::OuterHyphen);
-    }
-    if let Some(ending) = ending
-        && !ICANN_ENDINGS.contains(ending)
-    {
-        return Err(PlainNameError::UnknownEnding(ending.to_owned()));
-    }
+    let is_icann = ending.is_some_and(|ending| ICANN_ENDINGS.contains(ending));
     if name.len() > MAX_NAME_LEN
-        || (ending.is_some() && label.len() > MAX_ICANN_LABEL_LEN)
+        || (is_icann && label.len() > MAX_ICANN_LABEL_LEN)
     {
         return Err(PlainNameError::TooLong);
     }
@@ -134,7 +139,9 @@ pub fn name_hash(name: &str) -> BitName {
 
 /// `true` for names like `example.com`, which the ICANN Superkey can assign
 pub fn is_icann_name(name: &str) -> bool {
-    name.contains('.') && check_plain_name(name).is_ok()
+    name.split_once('.')
+        .is_some_and(|(_, ending)| ICANN_ENDINGS.contains(ending))
+        && check_plain_name(name).is_ok()
 }
 
 /// A name as it is stored in table 2
@@ -289,37 +296,40 @@ mod test {
         assert_eq!(parse_plain_name("Alice.P2P").unwrap(), "alice");
         assert_ne!(name_hash("google.com"), name_hash("google.com.p2p"));
         assert_ne!(name_hash("google.com"), name_hash("google"));
+        assert_ne!(name_hash("alice.bob"), name_hash("alice"));
+        assert!(!is_icann_name("alice.bob"));
     }
 
     #[test]
     fn allowed_characters() {
-        for name in ["a", "0", "luke-jr", "a--b", "example.pizza", "a.id"] {
+        for name in ["a", "0", "luke-jr", "a--b", "a.id", "alice.bob", "a.1-2"]
+        {
             assert_eq!(check_plain_name(name), Ok(()), "{name}");
         }
-        for name in ["Alice", "a_b", "a b", "a!", "a:b", "ä", "a_b.com"] {
+        for name in
+            ["Alice", "a_b", "a b", "a!", "a:b", "ä", "a_b.com", "a.b_c"]
+        {
             assert_eq!(
                 check_plain_name(name),
                 Err(PlainNameError::InvalidCharacter),
                 "{name}"
             );
         }
-        for name in ["-a", "a-", "-", "-a.com"] {
+        for name in ["-a", "a-", "-", "-a.com", "a-.bob", "a.-b", "a.b-"] {
             assert_eq!(
                 check_plain_name(name),
                 Err(PlainNameError::OuterHyphen),
                 "{name}"
             );
         }
-        for name in ["alice.bob", "alice.onion", "www.google.com", "a."] {
-            assert!(
-                matches!(
-                    check_plain_name(name),
-                    Err(PlainNameError::UnknownEnding(_))
-                ),
+        for name in ["bbc.co.uk", "google.com.p2p", "a..b"] {
+            assert_eq!(
+                check_plain_name(name),
+                Err(PlainNameError::TooManyDots),
                 "{name}"
             );
         }
-        for name in ["", ".com", ".p2p", "."] {
+        for name in ["", ".com", ".p2p", ".", "a."] {
             assert_eq!(
                 check_plain_name(name),
                 Err(PlainNameError::Empty),
@@ -331,6 +341,8 @@ mod test {
             (256, "", false),
             (63, ".com", true),
             (64, ".com", false),
+            (251, ".bob", true),
+            (252, ".bob", false),
         ] {
             let name = format!("{}{ending}", "a".repeat(n));
             assert_eq!(check_plain_name(&name).is_ok(), is_ok, "{n}{ending}");
@@ -339,7 +351,7 @@ mod test {
 
     #[test]
     fn plain_name_roundtrip() {
-        for name in ["alice", "google.com", "example.pizza"] {
+        for name in ["alice", "google.com", "example.pizza", "alice.bob"] {
             let plain = PlainName::new(name).unwrap();
             assert_eq!(plain.verify(&name_hash(name), None).unwrap(), name);
         }
@@ -348,6 +360,7 @@ mod test {
             ("alice.p2p", 1),
             ("google.com", 2),
             ("example.pizza", 0),
+            ("alice.bob", 0),
         ] {
             assert_eq!(PlainName::new(name).unwrap().suffix, suffix, "{name}");
         }

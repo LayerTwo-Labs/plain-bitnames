@@ -19,10 +19,12 @@ them against the hashes. `--node-level` selects which of this data a node keeps.
 ## Endings
 These endings all mean the same BitName, and can be left out: `.p2p`, `.alt`,
 `.bit`, `.i2p`, `.ecx`, `.ecash`, `.sat`, `.anarchy` and `.punk`. So
-`alice.p2p`, `alice.bit` and `alice` are one name. Names are in lowercase, and
-can only have the characters a-z, 0-9 and hyphen. They can't start or end with a
-hyphen.
+`alice.p2p`, `alice.bit` and `alice` are one name.
 
-Names with an ICANN ending, such as `google.com`, are separate. The list of
-ICANN endings in `res/names/icann_endings.txt` is frozen. No other dots are
-allowed, so `google.com.p2p` and `www.google.com` are not valid names.
+Names with an ICANN ending, such as `google.com`, are separate, and the ICANN
+Superkey can assign them. The list of ICANN endings in
+`res/names/icann_endings.txt` is frozen. Any other ending is just a part of the
+name: `alice.bob` is an ordinary name, and isn't `alice`.
+
+Names are in lowercase, and can only have the characters a-z, 0-9 and hyphen,
+with at most one dot. A hyphen can't be first, last or next to the dot.
