@@ -28,3 +28,10 @@ name: `alice.bob` is an ordinary name, and isn't `alice`.
 
 Names are in lowercase, and can only have the characters a-z, 0-9 and hyphen,
 with at most one dot. A hyphen can't be first, last or next to the dot.
+
+## Key Tool
+The Key Tool tab turns typed text into seed words, and shows the first public
+key and address of a wallet with those words. The words are the BIP39 form of
+the SHA-256 hash of the text: all of it for 24 words, or the first 16 bytes for
+12 words. The same text always gives the same result, so it must be long and
+random. Nothing that is typed there is saved.

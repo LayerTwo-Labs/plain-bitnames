@@ -11,6 +11,7 @@ mod bitnames;
 mod coins;
 mod console_logs;
 mod fonts;
+mod key_tool;
 mod messaging;
 mod miner;
 mod parent_chain;
@@ -23,6 +24,7 @@ use bitnames::BitNames;
 use coins::Coins;
 use console_logs::ConsoleLogs;
 use fonts::FONT_DEFINITIONS;
+use key_tool::KeyTool;
 use messaging::Messaging;
 use miner::Miner;
 use parent_chain::ParentChain;
@@ -160,6 +162,7 @@ pub struct EguiApp {
     bottom_panel: BottomPanel,
     coins: Coins,
     console_logs: ConsoleLogs,
+    key_tool: KeyTool,
     messaging: Messaging,
     miner: Miner,
     parent_chain: ParentChain,
@@ -181,6 +184,8 @@ enum Tab {
     Paymail,
     #[strum(to_string = "Messaging")]
     Messaging,
+    #[strum(to_string = "Key Tool")]
+    KeyTool,
     #[strum(to_string = "Activity")]
     Activity,
     #[strum(to_string = "Console / Logs")]
@@ -226,6 +231,7 @@ impl EguiApp {
             bottom_panel,
             coins,
             console_logs,
+            key_tool: KeyTool::default(),
             messaging: Messaging::new(),
             miner: Miner::default(),
             parent_chain,
@@ -243,9 +249,10 @@ impl eframe::App for EguiApp {
             && !app.wallet.has_seed().unwrap_or(false)
         {
             egui::CentralPanel::default().show(ui, |ui| {
-                egui::Window::new("Set Seed").show(ui, |ui| {
-                    self.set_seed.show(app, ui);
-                });
+                ui.heading("Set Seed");
+                self.set_seed.show(app, ui);
+                ui.separator();
+                self.key_tool.show(ui);
             });
         } else {
             egui::Panel::top("tabs").show(ui, |ui| {
@@ -278,6 +285,7 @@ impl eframe::App for EguiApp {
                 Tab::Messaging => {
                     self.messaging.show(self.app.as_ref(), ui);
                 }
+                Tab::KeyTool => self.key_tool.show(ui),
                 Tab::Activity => {
                     self.activity.show(self.app.as_ref(), ui);
                 }
