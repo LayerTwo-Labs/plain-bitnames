@@ -1,18 +1,9 @@
 use crate::app::App;
 use eframe::egui;
 
+#[derive(Default)]
 pub struct SetSeed {
     seed: String,
-    passphrase: String,
-}
-
-impl Default for SetSeed {
-    fn default() -> Self {
-        Self {
-            seed: "".into(),
-            passphrase: "".into(),
-        }
-    }
 }
 
 impl SetSeed {
@@ -30,11 +21,6 @@ impl SetSeed {
                 self.seed = mnemonic.phrase().into();
             }
         });
-        let passphrase_edit = egui::TextEdit::singleline(&mut self.passphrase)
-            .hint_text("passphrase")
-            .password(true)
-            .clip_text(false);
-        ui.add(passphrase_edit);
         let mnemonic =
             bip39::Mnemonic::from_phrase(&self.seed, bip39::Language::English);
         if ui
