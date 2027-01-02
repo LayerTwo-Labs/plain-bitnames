@@ -86,9 +86,20 @@ impl KeyTool {
         }
     }
 
+    fn viewport_id() -> egui::ViewportId {
+        egui::ViewportId::from_hash_of("key_tool")
+    }
+
     pub fn show_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Tools", |ui| {
-            self.is_open |= ui.button("Key Tool").clicked();
+            if ui.button("Key Tool").clicked() {
+                self.is_open = true;
+                // It may be open already, behind another window
+                ui.ctx().send_viewport_cmd_to(
+                    Self::viewport_id(),
+                    egui::ViewportCommand::Focus,
+                );
+            }
         });
     }
 
@@ -97,13 +108,18 @@ impl KeyTool {
         if !self.is_open {
             return;
         }
-        let mut is_open = true;
-        egui::Window::new("Key Tool")
-            .open(&mut is_open)
-            .default_pos((24., 60.))
-            .default_size((720., 420.))
-            .show(ctx, |ui| self.show(ui));
-        if !is_open {
+        let builder = super::viewport()
+            .with_title("BitNames Key Tool")
+            .with_inner_size((800., 480.));
+        let close = ctx.show_viewport_immediate(
+            Self::viewport_id(),
+            builder,
+            |ui, _class| {
+                egui::CentralPanel::default().show(ui, |ui| self.show(ui));
+                ui.input(|input| input.viewport().close_requested())
+            },
+        );
+        if close {
             *self = Self::default();
         }
     }

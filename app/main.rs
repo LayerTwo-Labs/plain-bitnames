@@ -186,7 +186,7 @@ fn run_egui_app(
     app: Option<crate::app::App>,
 ) -> Result<(), eframe::Error> {
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
+        viewport: gui::viewport()
             .with_inner_size(eframe::egui::vec2(1280.0, 720.0)),
         ..Default::default()
     };

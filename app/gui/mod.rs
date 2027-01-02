@@ -1,4 +1,7 @@
-use std::task::Poll;
+use std::{
+    sync::{Arc, LazyLock},
+    task::Poll,
+};
 
 use eframe::egui::{self, Color32, RichText};
 use plain_bitnames::{util::Watchable, wallet::Wallet};
@@ -153,6 +156,21 @@ impl BottomPanel {
             });
         });
     }
+}
+
+/// What all windows of the app have in common.
+/// Wayland shows the icon of the desktop entry with this app ID instead.
+pub fn viewport() -> egui::ViewportBuilder {
+    static ICON: LazyLock<Arc<egui::IconData>> = LazyLock::new(|| {
+        let png = include_bytes!("../../res/icon.png");
+        Arc::new(
+            eframe::icon_data::from_png_bytes(png)
+                .expect("the icon should be a valid PNG"),
+        )
+    });
+    egui::ViewportBuilder::default()
+        .with_app_id("com.layertwolabs.bitnames2")
+        .with_icon(ICON.clone())
 }
 
 pub struct EguiApp {
