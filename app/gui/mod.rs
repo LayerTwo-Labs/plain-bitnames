@@ -184,8 +184,6 @@ enum Tab {
     Paymail,
     #[strum(to_string = "Messaging")]
     Messaging,
-    #[strum(to_string = "Key Tool")]
-    KeyTool,
     #[strum(to_string = "Activity")]
     Activity,
     #[strum(to_string = "Console / Logs")]
@@ -245,14 +243,15 @@ impl EguiApp {
 impl eframe::App for EguiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui.request_repaint();
+        self.key_tool.show_window(ui.ctx());
         if let Some(app) = self.app.as_ref()
             && !app.wallet.has_seed().unwrap_or(false)
         {
+            egui::Panel::top("tools")
+                .show(ui, |ui| ui.horizontal(|ui| self.key_tool.show_menu(ui)));
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.heading("Set Seed");
                 self.set_seed.show(app, ui);
-                ui.separator();
-                self.key_tool.show(ui);
             });
         } else {
             egui::Panel::top("tabs").show(ui, |ui| {
@@ -264,7 +263,8 @@ impl eframe::App for EguiApp {
                             tab_variant,
                             tab_name,
                         );
-                    })
+                    });
+                    self.key_tool.show_menu(ui);
                 });
             });
             egui::Panel::bottom("bottom_panel")
@@ -285,7 +285,6 @@ impl eframe::App for EguiApp {
                 Tab::Messaging => {
                     self.messaging.show(self.app.as_ref(), ui);
                 }
-                Tab::KeyTool => self.key_tool.show(ui),
                 Tab::Activity => {
                     self.activity.show(self.app.as_ref(), ui);
                 }

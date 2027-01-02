@@ -18,6 +18,7 @@ fn looks_guessable(text: &str) -> bool {
 // Doesn't implement `Debug`, so that the text can't end up in a log
 #[derive(Default)]
 pub struct KeyTool {
+    is_open: bool,
     text: String,
     words: WordCount,
     res: Option<Result<TextSeed, String>>,
@@ -64,6 +65,7 @@ impl KeyTool {
             }
             if ui.button("Clear").clicked() {
                 *self = Self {
+                    is_open: true,
                     words: self.words,
                     ..Self::default()
                 };
@@ -84,9 +86,30 @@ impl KeyTool {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    pub fn show_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Tools", |ui| {
+            self.is_open |= ui.button("Key Tool").clicked();
+        });
+    }
+
+    /// Show the window, if it is open. Closing it forgets the text.
+    pub fn show_window(&mut self, ctx: &egui::Context) {
+        if !self.is_open {
+            return;
+        }
+        let mut is_open = true;
+        egui::Window::new("Key Tool")
+            .open(&mut is_open)
+            .default_pos((24., 60.))
+            .default_size((720., 420.))
+            .show(ctx, |ui| self.show(ui));
+        if !is_open {
+            *self = Self::default();
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Key Tool");
             ui.label(
                 "Turn random typing into seed words, and the first public key \
                  and address of a BitNames wallet with those words. The same \
@@ -102,7 +125,7 @@ impl KeyTool {
             );
             ui.label(
                 "Nothing here is saved, and this wallet isn't changed. Write \
-                 the words down before you close the app.",
+                 the words down before you close this window.",
             );
             ui.add_space(8.);
             self.show_input(ui);
